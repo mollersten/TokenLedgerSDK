@@ -1,5 +1,5 @@
 // End-to-end checks of TokenLedgerClient.importTenants against a running TokenLedger,
-// on a fresh free-plan account (120 requests/hour, 10/s), to show imports don't count.
+// on a fresh free-plan account (120 actions an hour, 10 requests/s), to show imports don't count.
 // Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/import.e2e.ts
@@ -126,12 +126,12 @@ await check("a request that cannot reach the server is reported per customer, no
   assert.ok(r.tenants.every((t) => t.error === "network_error"));
 });
 
-await check("none of the import requests counted toward the free plan's 120/hour", async () => {
-  // Counted so far: 3 getWallet calls + 2 chargeOnce (reserve + commit for
-  // the fresh one, reserve only for the paid one) = 3 + 3 = 6, and this call.
+await check("only actions counted toward the free plan's 120 an hour, not imports or reads", async () => {
+  // Counted so far: the reserves of 2 chargeOnce calls. Their commit and the
+  // getWallet reads (including this one) don't count, and neither do imports.
   await client.getWallet(big);
   assert.equal(client.rateLimit?.limit, 120);
-  assert.equal(client.rateLimit?.remaining, 120 - 7);
+  assert.equal(client.rateLimit?.remaining, 120 - 2);
 });
 
 console.log(`\n${passed} checks passed`);

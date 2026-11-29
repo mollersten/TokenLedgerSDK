@@ -1,8 +1,8 @@
 // End-to-end checks of TokenLedgerClient.chargeOnce against a running TokenLedger.
 // Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
-// and give it a key for an account without request limits (admin create-account
-// --plan paid --hourly-requests unlimited --monthly-requests unlimited --rate-limit unlimited).
+// and give it a key for an account without limits (admin create-account
+// --plan paid --hourly-actions unlimited --monthly-actions unlimited --rate-limit unlimited).
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/charge-once.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";

@@ -14,6 +14,8 @@ process crashes.
   can never charge a customer twice.
 - Not using JavaScript? Call the [HTTP API](#http-api-any-language) directly
   from Python, Go, Ruby, PHP, Java, .NET or any other backend.
+- Using Claude Code or another AI coding assistant? Point it at
+  [`llms.txt`](llms.txt). See [Using an AI coding assistant](#using-an-ai-coding-assistant).
 
 ## Contents
 
@@ -26,6 +28,7 @@ process crashes.
   - [`meter`](#meter): charge what some work used
   - [`chargeOnce`](#chargeonce): charge for an item only the first time
   - [`importCustomers`](#importcustomers): move customers from another system
+- [Using an AI coding assistant](#using-an-ai-coding-assistant)
 - [More control](#more-control)
 - [Concepts](#concepts)
 - [Give credits](#give-credits)
@@ -290,6 +293,35 @@ const { imported, failed } = await ledger.importCustomers([
 Switch a customer to TokenLedger only after they're imported, and stop
 spending in the old system first.
 
+## Using an AI coding assistant
+
+You can have Claude Code, Cursor, Copilot or another coding assistant add
+TokenLedger to your app. Give it a prompt like this, with your own prices:
+
+```text
+Add TokenLedger to this app. Read https://github.com/mollersten/TokenLedgerSDK/blob/main/llms.txt first and follow its rules.
+New users get 100 credits when they sign up. A report costs 5 credits.
+An email lookup costs 1 credit, charged only once per person.
+```
+
+[`llms.txt`](llms.txt) is a short guide written for coding assistants. It
+tells them to:
+
+- keep the API key on the server, reading it from the environment variable
+  `TOKENLEDGER_API_KEY`;
+- ask you for prices instead of guessing;
+- use the six functions;
+- make signup bonuses and payments safe to repeat;
+- answer "not enough credits" with a clear 402 instead of an error page.
+
+`llms.txt` is also included in the npm package, as
+`node_modules/tokenledger-sdk/llms.txt`.
+
+Before you start, add your API key to your server's environment as
+`TOKENLEDGER_API_KEY`, for example in a `.env` file that git ignores. There's
+no test mode yet: everything the assistant tries runs against your real
+account. The guide tells it to test with one test customer and keep calls few.
+
 ## More control
 
 The six functions cover most apps. The sections below show the full API
@@ -522,7 +554,7 @@ for (const tenant of report.tenants) {
   - `invalid_import`;
   - `item_charge_in_progress`: one of the customer's items was being charged.
     Rerun once it settles.
-- **Request limits:** imports don't count toward the account's request
+- **Limits:** imports don't count toward the account's hourly or monthly
   limits.
 - **Daily cap:** each account can import up to 1,000,000 customers and
   50,000,000 purchases per UTC day. Past that, customers are reported as failed
@@ -601,7 +633,7 @@ Common codes on `TokenLedgerApiError`:
   a call idempotent across process restarts as well:
 
   ```ts
-  await ledger.grant({ tenantId: "cus_123", amount: 500 }, { idempotencyKey: `invoice:${invoiceId}` });
+  await ledger.addCredits("cus_123", 500, { idempotencyKey: `invoice:${invoiceId}` });
   ```
 
   A key replays the first answer it got, including refusals: a `reserve` that
@@ -614,17 +646,60 @@ Common codes on `TokenLedgerApiError`:
 
 ## Rate limits
 
-Limits depend on your plan. On the free plan, an account can make 120 requests
-per hour. The first time it goes over, a one-time 24-hour grace period starts
-with a higher limit (600 per hour), so you have time to upgrade. After that,
-requests over the limit fail with `hourly_limit_exceeded` until the next hour.
+Limits depend on your plan, and are counted in **actions**:
 
-`ledger.rateLimit` shows where the account stands, as of the last response:
+| Plan | Price | Normal rate | Burst | Reads |
+| --- | --- | --- | --- | --- |
+| Free | $0 | 120 actions an hour | 5 actions a second | 10 a second |
+| Starter | $19 a month | 2 actions a second | 20 actions a second | 50 a second |
+| Pro | $97 a month | 25 actions a second | 250 actions a second | 250 a second |
+| Scale | $247 a month | 300 actions a second | 1,000 actions a second | 1,000 a second |
+| Trial | 7 days free | as Scale | as Scale | as Scale |
+
+Larger custom plans are available.
+
+**What counts as an action:** a call that adds or takes credits.
+- `addCredits`, `charge`, `meter` and `chargeOnce` each count once, and so do
+  `grant` and `reserve` in the full API.
+- Finishing a charge doesn't count again, so a started charge can always
+  finish.
+- Reading balances, settings and imports don't count as actions. Reads have a
+  per-second limit of their own (the last column).
+
+**Bursting:** an account may run above its normal rate, up to its burst, for
+1% of the time. More than the burst within one second gives `rate_limited`,
+which the client retries by itself a moment later.
+
+**Outgrowing your plan:** the first time an account uses up its share of
+bursting, or the free plan's 120 actions in an hour, a one-time 24-hour grace
+period starts instead of a refusal.
+- **During the grace period**, a paid plan may run at its burst all the time,
+  and a free account may do up to 600 actions an hour.
+- **Every response points to the next plan:** the free trial from Free, Pro
+  from Starter, Scale from Pro, and a custom plan from Scale.
+- **After the grace period**, the plan's limits apply again:
+  - a paid plan that's used up its bursting runs at its normal rate until it
+    has run below it for a while;
+  - a free account gets `hourly_limit_exceeded` until the next hour.
+  - Reads keep working.
+
+`ledger.upgrade` tells you when that happens. Pass it on to whoever runs the
+account (log it, alert, show it in your admin page), not to your end users:
+
+```ts
+if (ledger.upgrade) {
+  const { plan, graceEndsAt } = ledger.upgrade;
+  console.warn(`TokenLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
+}
+```
+
+Errors from plan limits carry the same notice as `error.upgrade`.
+`ledger.rateLimit` shows where a free account stands against its hourly
+limit, as of the last response:
 
 ```ts
 const limit = ledger.rateLimit; // undefined if the account has no hourly limit
-if (limit?.graceEndsAt) console.warn(`grace period ends ${limit.graceEndsAt.toISOString()}: upgrade before then`);
-if (limit && limit.remaining < 10) console.warn(`${limit.remaining} requests left until ${limit.resetAt.toISOString()}`);
+if (limit && limit.remaining < 10) console.warn(`${limit.remaining} actions left until ${limit.resetAt.toISOString()}`);
 ```
 
 ## Client options
@@ -745,14 +820,23 @@ field, such as `invalid_amount`, `invalid_ttl_seconds` or `invalid_item_key`.
 
 ### Rate-limit headers
 
-Accounts with an hourly limit get these headers on every counted response:
+Limits count actions, as described under [Rate limits](#rate-limits):
+- `POST /v1/credits/grant` is one action.
+- `POST /v1/credits/reserve` plus its commit or release is one action, split
+  half and half.
+- Reads (`GET`) have a per-second limit of their own.
+- Commits, releases, reads and settings never count toward the hourly limit,
+  and are never refused by it.
+
+Responses carry these headers:
 
 | Header | Meaning |
 | --- | --- |
-| `X-RateLimit-Limit` | Requests allowed this hour |
-| `X-RateLimit-Remaining` | Requests left this hour |
-| `X-RateLimit-Reset` | When the count resets, as Unix time in seconds |
-| `X-RateLimit-Grace-Ends` | Only while the one-time grace period runs: when it ends, as Unix time in seconds |
+| `X-RateLimit-Limit` | Free plan only: actions allowed this hour |
+| `X-RateLimit-Remaining` | Free plan only: actions left this hour |
+| `X-RateLimit-Reset` | Free plan only: when the count resets, as Unix time in seconds |
+| `X-RateLimit-Grace-Ends` | While the one-time grace period runs: when it ends, as Unix time in seconds |
+| `X-Upgrade-To` | During the grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `starter`, `pro`, `scale`, or `paid` for a custom plan) |
 
 ### `POST /v1/credits/grant`
 
@@ -1092,7 +1176,7 @@ listed with their own error and don't stop the rest:
 `error` and `message`.
 
 **Limits and errors:**
-- Imports don't count toward your request limits.
+- Imports don't count toward your hourly or monthly limits.
 - At most 2 imports can run at once per account. A third gets 409
   `import_in_progress`.
 - Each account can import up to 1,000,000 customers and 50,000,000 purchases

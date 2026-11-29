@@ -1,0 +1,230 @@
+# TokenLedger SDK (tokenledger-sdk)
+
+> Usage-based credits for an app's customers: give credits, charge for actions,
+> charge for an item only the first time, and meter work whose cost is only
+> known afterwards. A TypeScript SDK on npm (`tokenledger-sdk`), plus a JSON
+> HTTP API for backends in other languages.
+
+This file is for AI coding assistants adding TokenLedger to someone's app.
+Follow the rules, use the six functions, and see the README for anything else.
+
+## Rules
+
+1. **Server-side only.** Read the API key from the environment variable
+   `TOKENLEDGER_API_KEY`. Never put it in frontend code (browser bundles,
+   mobile apps, anything shipped to users) or in committed files. If the app
+   has no backend, stop and tell the user: TokenLedger must be called from a
+   server-side function, such as an API route, a serverless function or an
+   edge function. The frontend calls that function, and the function calls
+   TokenLedger.
+2. **Never invent, print or log the key.** If `TOKENLEDGER_API_KEY` isn't
+   set, ask the user to add it to their environment. They get the key with
+   their TokenLedger account.
+   - **Key file in git:** if the key lives in a `.env` file, check that
+     `.gitignore` lists `.env`, and add it if it doesn't.
+   - **Loading it:** load the key the way the app already loads its
+     environment, such as dotenv or the framework's built-in support. A plain
+     Node app can use `node --env-file=.env` (Node 20.6+), but production
+     should set real environment variables, so don't make startup depend on a
+     `.env` file existing.
+3. **Use the business rules the user gave, and don't guess the rest.** The
+   rules are:
+   - what each action costs in credits;
+   - how many credits new customers get, and when they get more (monthly,
+     after a payment, never);
+   - what counts as one item for `chargeOnce`.
+
+   Use whatever the user's request already states. Ask about what's missing.
+   If you can't ask, pick the simplest option, such as no refills, and list
+   every assumption in your summary to the user.
+4. **The customer id is the app's own stable user or account id**, such as
+   the primary key from its database. Don't use the email address (it can
+   change) or a session id. Credits belong to whoever pays: per user, or per
+   organisation in a team product. The full API and the HTTP API call it
+   `tenantId` / `tenant_id`.
+5. **Use the six functions below.** Use the rest of the SDK only when they
+   can't do what's needed.
+6. **Make event-driven grants and charges safe to repeat.** Pass an
+   `idempotencyKey` built from the event's id: `signup:${userId}` for a signup
+   bonus, the payment id for a top-up, the order id for an order. A retry, or
+   a duplicate webhook, then can't grant or charge twice.
+   - **Keys are per customer.** The same key used for two customers counts as
+     two separate calls. So decide which customer a payment belongs to in the
+     app, for example from the payment's metadata, and always credit that
+     customer.
+   - **A repeat with the same key answers with the first call's result,** so a
+     repeated `addCredits` returns the balance from that time, not the current
+     one.
+   - **A failed signup grant:** if the grant fails, for example because the
+     network is down, don't fail the signup. Record in the app's database
+     whether the grant went through. Until it has, retry the same
+     `addCredits` call with the same key, such as on the user's next request.
+     The key makes retries safe for 24 hours, which is how long the server
+     remembers it. Never retry with a new key. After 24 hours, ask the user
+     before granting again.
+7. **Don't charge for work that failed.** When an action can fail after it
+   starts (a call to an external API, a model call, a file conversion), use
+   `meter(customerId, price, work)`. For a fixed price, don't call `use`: the
+   full price is then charged, and only if `work` succeeds.
+   - If `work` throws, nothing is charged and the error comes back out of
+     `meter`. Answer it the way the app already answers that failure.
+   - Use `charge` only for actions that can't fail afterwards, or after the
+     work has succeeded.
+8. **Handle `InsufficientCreditsError`.** Answer with HTTP 402 and a clear
+   message, such as `{ "error": "not_enough_credits", "balance": n }`, not a
+   500. Don't do the paid work. The frontend should show a "top up" prompt.
+9. **Deliver after the call resolves.** With `chargeOnce` and `meter`, do the
+   work inside the callback and send the result to the user only after the
+   call returns.
+10. **There is no test mode.** Every call goes to the user's real TokenLedger
+    account. Test with one dedicated customer id (such as `test_user_1`),
+    keep test calls few, and never loop or load test. The free plan allows
+    120 actions an hour (see the table below), at most 5 in one second, and 10
+    reads a second. If the user runs a local TokenLedger server, point the
+    client at it with `baseUrl`.
+    - **Balances:** `getBalance` doesn't count as an action, so the app can
+      show the balance after each action. `addCredits` and `charge` already
+      return the new balance; use that instead of asking again.
+11. **Tell the account's owner when the plan is too small.** When an
+    account outgrows its plan, a one-time 24-hour grace period starts and
+    every response points to the next plan: `ledger.upgrade` (and
+    `error.upgrade` on refusals) is `{ plan, graceEndsAt? }`. Pass it on to
+    whoever runs the app: log a warning, send an alert, or show it in the
+    app's admin page. Never show it to the app's end users.
+12. **Only import when asked.** Use `importCustomers` only when the user is
+    moving customers from another billing system.
+13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
+    rules apply. See the HTTP API section of the README.
+
+## Install and set up
+
+```bash
+npm install tokenledger-sdk
+```
+
+Use version 0.2 or later, which has the six functions below. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:tokenledger-sdk`) and Bun.
+
+```ts
+// Create one client on the server and reuse it.
+import { TokenLedgerClient } from "tokenledger-sdk";
+
+export const ledger = new TokenLedgerClient({ apiKey: process.env.TOKENLEDGER_API_KEY! });
+```
+
+The client talks to the hosted API at `https://tokenledger-api.fly.dev` by
+default. It retries network errors and busy responses by itself, and never
+charges twice.
+
+## The six functions
+
+All of them are methods on `ledger`, and the last argument is always
+optional. `charge`, `meter` and `chargeOnce` take `{ feature }`, a label for
+what the charge was for that shows in the customer's ledger. For `chargeOnce`,
+the feature is also part of the item.
+
+- `addCredits(customerId, credits, { expiresAt?, idempotencyKey?, reason? })`
+  gives a customer credits. **Returns** the new balance (a number).
+- `charge(customerId, credits, { feature?, idempotencyKey? })` takes credits
+  for something with a fixed price. **Returns** the new balance. **Throws**
+  `InsufficientCreditsError` when the balance is too low; nothing is charged.
+- `getBalance(customerId)` **returns** the spendable credits: 0 for a customer
+  who has never been given any.
+- `meter(customerId, maxCredits, async (use) => { ...; use(cost); return result }, { feature?, ttlSeconds? })`
+  runs work whose cost is known only afterwards:
+  - `maxCredits` is held while the work runs;
+  - it charges what was passed to `use` (several calls add up), or
+    `maxCredits` if `use` is never called;
+  - if the work throws, nothing is charged.
+
+  **Returns** what the work returns. **Throws** `InsufficientCreditsError`
+  before running the work if the customer can't cover `maxCredits`. Set
+  `{ ttlSeconds }` above the slowest run (the default is 60). Work that runs
+  longer is not charged, and `meter` throws instead of returning its result.
+- `chargeOnce(customerId, itemKey, credits, produce, { feature?, ttlSeconds? })`
+  charges for an item only the first time a customer gets it; after that it's
+  free.
+  - `produce` makes the item and receives `{ alreadyCharged }`.
+  - Return `noCharge(value)` from `produce` to deliver without charging, for
+    example when a lookup found nothing.
+  - Keep `itemKey` as narrow as what's delivered, for example
+    `email:${personId}`.
+
+  **Returns** what `produce` returns. **Throws** `InsufficientCreditsError`
+  before calling `produce`.
+- `importCustomers([{ id, credits?, owns?: [itemKey, ...] }])` moves customers
+  from another system. It's safe to run again. **Returns**
+  `{ imported, alreadyImported, skipped, failed: [{ id, error, message }] }`.
+
+**Actions per call**, which is what the hourly limit counts:
+
+| Call | Actions |
+| --- | --- |
+| `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits |
+| `getBalance` | 0 |
+| `importCustomers` | 0 |
+
+Finishing a charge never counts again, and it's never refused by the hourly
+limit, so a charge that has started always completes.
+
+## Common patterns
+
+The samples are TypeScript. In plain JavaScript, drop the type annotations.
+
+```ts
+import { InsufficientCreditsError, noCharge } from "tokenledger-sdk";
+
+// Signup bonus, safe if the signup handler runs twice.
+export async function onSignup(userId: string) {
+  await ledger.addCredits(userId, 100, { idempotencyKey: `signup:${userId}` });
+}
+
+// A paid action that can fail: charged only if it succeeds.
+export async function createReport(userId: string, input: ReportInput): Promise<Response> {
+  try {
+    const report = await ledger.meter(userId, 5, () => generateReport(input));
+    return Response.json(report);
+  } catch (error) {
+    if (error instanceof InsufficientCreditsError) {
+      return Response.json({ error: "not_enough_credits", balance: error.availableCredits }, { status: 402 });
+    }
+    throw error;
+  }
+}
+
+// Pay once per item: the first lookup costs 1 credit, repeats are free,
+// and a lookup that finds nothing costs nothing.
+export async function findEmail(userId: string, personId: string): Promise<string | null> {
+  return ledger.chargeOnce<string | null>(userId, `email:${personId}`, 1, async () => {
+    return (await lookUpEmail(personId)) ?? noCharge(null);
+  });
+}
+
+// Show the balance in the app.
+export async function balanceOf(userId: string): Promise<number> {
+  return ledger.getBalance(userId);
+}
+```
+
+`findEmail` throws `InsufficientCreditsError` too: answer it with a 402, as
+in `createReport`.
+
+## Errors
+
+- `InsufficientCreditsError`: not enough credits (HTTP 402). Has
+  `availableCredits`.
+- `TokenLedgerApiError`: any other error answer. Has `status`, `code` and,
+  when the plan is too small, `upgrade`. Codes include:
+  - `invalid_api_key` (401): the key is wrong;
+  - `hourly_limit_exceeded` (429): the free plan's 120 actions an hour are used
+    up, though reads still work;
+  - `rate_limited` (429): more than the plan allows per second. The client
+    already retried it.
+- `TokenLedgerNetworkError`: the API couldn't be reached, after the automatic
+  retries.
+
+## Docs
+
+- [README](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md): the full documentation
+- [Raw README](https://raw.githubusercontent.com/mollersten/TokenLedgerSDK/main/README.md): the same, as plain Markdown
+- [HTTP API](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md#http-api-any-language): endpoints for non-JavaScript backends
+- [npm package](https://www.npmjs.com/package/tokenledger-sdk)

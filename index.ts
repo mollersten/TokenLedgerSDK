@@ -453,20 +453,45 @@ export interface AccountSettings {
 // ---------------------------------------------------------------------------
 
 /**
- * Where your account stands against its hourly request limit (free plan:
- * 120/hour). The first time the account goes over it, a one-time 24-hour
- * grace period starts with a higher limit (600/hour) so you have time to
- * upgrade; after that, requests over the limit fail with
- * `hourly_limit_exceeded` until the next hour.
+ * Where a free-plan account stands against its hourly limit on actions (120
+ * an hour). An action is a call that adds or takes credits: each
+ * `addCredits`, `charge`, `meter`, `chargeOnce`, `grant` and `reserve`
+ * counts once. Reads, settings, imports, and the commit or release that
+ * finishes a charge don't count. The first time the account goes over it, a
+ * one-time 24-hour grace period starts with a higher limit (600 an hour) so
+ * you have time to upgrade (see `TokenLedgerClient.upgrade`); after that,
+ * actions over the limit fail with `hourly_limit_exceeded` until the next
+ * hour. Paid plans have no hourly limit, only per-second limits.
  */
 export interface RateLimitInfo {
-  /** Requests allowed this hour (the grace limit while the grace period runs). */
+  /** Actions allowed this hour (the grace limit while the grace period runs). */
   limit: number;
   remaining: number;
   /** When this hour's count resets. */
   resetAt: Date;
   /** Set while the grace period runs: upgrade before then. */
   graceEndsAt?: Date;
+}
+
+/**
+ * The account has outgrown its plan: sent while its one-time grace period
+ * runs, and with refusals by its plan's limits.
+ */
+export interface UpgradeNotice {
+  /**
+   * The plan to move to: `trial` (the 7-day trial of Scale, from free),
+   * `starter`, `pro`, `scale`, or `paid` (a custom plan, from Scale).
+   */
+  plan: string;
+  /** Set while the grace period runs: upgrade before then. */
+  graceEndsAt?: Date;
+}
+
+function parseUpgrade(headers: Headers): UpgradeNotice | undefined {
+  const plan = headers.get("x-upgrade-to");
+  if (plan === null) return undefined;
+  const graceEnds = headers.get("x-ratelimit-grace-ends");
+  return { plan, ...(graceEnds !== null ? { graceEndsAt: new Date(Number(graceEnds) * 1000) } : {}) };
 }
 
 function parseRateLimit(headers: Headers): RateLimitInfo | undefined {
@@ -502,8 +527,16 @@ export class TokenLedgerApiError extends Error {
   readonly retryAfterSeconds: number | undefined;
   /** The account's hourly limit, if it has one. */
   readonly rateLimit: RateLimitInfo | undefined;
+  /** Set when the account's plan is too small for what it's doing: the plan to move to. */
+  readonly upgrade: UpgradeNotice | undefined;
 
-  constructor(status: number, body: unknown, retryAfterSeconds?: number, rateLimit?: RateLimitInfo) {
+  constructor(
+    status: number,
+    body: unknown,
+    retryAfterSeconds?: number,
+    rateLimit?: RateLimitInfo,
+    upgrade?: UpgradeNotice,
+  ) {
     const record = isRecord(body) ? body : {};
     const code = typeof record.error === "string" ? record.error : `http_${status}`;
     const detail = typeof record.message === "string" ? `: ${record.message}` : "";
@@ -514,6 +547,7 @@ export class TokenLedgerApiError extends Error {
     this.body = body;
     this.retryAfterSeconds = retryAfterSeconds;
     this.rateLimit = rateLimit;
+    this.upgrade = upgrade;
   }
 }
 
@@ -647,6 +681,7 @@ export class TokenLedgerClient {
   readonly #maxRetries: number;
   readonly #retryDelayMs: number;
   #rateLimit: RateLimitInfo | undefined;
+  #upgrade: UpgradeNotice | undefined;
 
   constructor(options: TokenLedgerClientOptions) {
     // An empty string is a mistake (say, an unset env var), not a request for
@@ -1167,7 +1202,7 @@ export class TokenLedgerClient {
    * Any number of customers can be passed. They are sent 100 per request
    * (and at most 5 000 purchases per request; a customer with more is spread
    * over follow-up requests). Imports do not count toward the account's
-   * request limits.
+   * limits.
    *
    * Safe to rerun, at any time: with the same `importId` and data, customers
    * already imported are skipped (`replayed`), so a crash halfway costs
@@ -1322,6 +1357,16 @@ export class TokenLedgerClient {
     return this.#rateLimit;
   }
 
+  /**
+   * Set when the most recent response said the account has outgrown its
+   * plan: while its one-time grace period runs, or with a refusal by its
+   * plan's limits. Tell whoever runs the account (log it, alert, show it in
+   * your admin page), not your end users.
+   */
+  get upgrade(): UpgradeNotice | undefined {
+    return this.#upgrade;
+  }
+
   // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
@@ -1442,6 +1487,8 @@ export class TokenLedgerClient {
 
       const rateLimit = parseRateLimit(response.headers);
       this.#rateLimit = rateLimit;
+      const upgrade = parseUpgrade(response.headers);
+      this.#upgrade = upgrade;
       let parsed: unknown = {};
       if (text) {
         try {
@@ -1461,7 +1508,7 @@ export class TokenLedgerClient {
         continue;
       }
       if (response.status === 402) throw new InsufficientCreditsError(json);
-      throw new TokenLedgerApiError(response.status, json, retryAfter, rateLimit);
+      throw new TokenLedgerApiError(response.status, json, retryAfter, rateLimit, upgrade);
     }
   }
 

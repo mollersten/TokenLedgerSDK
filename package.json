@@ -1,6 +1,6 @@
 {
   "name": "tokenledger-sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency TypeScript client for the TokenLedger credit ledger API",
   "keywords": ["tokenledger", "credits", "usage-based-billing", "metering", "ledger", "entitlements"],
   "license": "MIT",
@@ -21,7 +21,7 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": ["dist", "llms.txt"],
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json",
