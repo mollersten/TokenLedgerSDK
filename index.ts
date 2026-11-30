@@ -474,24 +474,64 @@ export interface RateLimitInfo {
 }
 
 /**
- * The account has outgrown its plan: sent while its one-time grace period
- * runs, and with refusals by its plan's limits.
+ * Where the account's plan is heading, for whoever runs the account. Sent:
+ * - when the account has outgrown its plan: while its one-time grace period
+ *   runs, and with refusals by its plan's limits;
+ * - on every response during the free trial;
+ * - on every response while a payment is due.
  */
 export interface UpgradeNotice {
   /**
-   * The plan to move to: `trial` (the 7-day trial of Scale, from free),
-   * `starter`, `pro`, `scale`, or `paid` (a custom plan, from Scale).
+   * The plan to move to:
+   * - after outgrowing a plan: `trial` (the 7-day free trial of Scale, from
+   *   free), `starter` (from free, once the account has had its trial), `pro`
+   *   (from starter), `scale` (from pro), or `paid` (a custom plan, from
+   *   scale);
+   * - during the trial: `starter`, `pro` or `scale`, the plan the traffic so
+   *   far fits. The account moves to it, and is billed for it with the card
+   *   it gave to start the trial, when the trial ends (`trialEndsAt`). (A
+   *   trial from before trials needed a card has none, and says `free`.)
+   * - while a payment is due (`paymentDueBy`): the plan being paid for.
    */
   plan: string;
   /** Set while the grace period runs: upgrade before then. */
   graceEndsAt?: Date;
+  /**
+   * A web page where the account's owner gives a card:
+   * - from free with `plan` `trial`: to start the 7-day free trial (nothing is
+   *   charged until it ends);
+   * - from free with `plan` `starter`: the account has had its trial, so the
+   *   card moves it to the plan its last 7 days of traffic fit, billed at once;
+   * - while a payment is due: to pay with a working card.
+   */
+  cardUrl?: string;
+  /** During the trial: when it ends and the account moves to `plan`. */
+  trialEndsAt?: Date;
+  /**
+   * A payment failed: give a working card at `cardUrl` before then, or the
+   * account moves to the free plan.
+   */
+  paymentDueBy?: Date;
+}
+
+function unixDate(headers: Headers, name: string): Date | undefined {
+  const value = headers.get(name);
+  return value === null ? undefined : new Date(Number(value) * 1000);
 }
 
 function parseUpgrade(headers: Headers): UpgradeNotice | undefined {
   const plan = headers.get("x-upgrade-to");
   if (plan === null) return undefined;
-  const graceEnds = headers.get("x-ratelimit-grace-ends");
-  return { plan, ...(graceEnds !== null ? { graceEndsAt: new Date(Number(graceEnds) * 1000) } : {}) };
+  const notice: UpgradeNotice = { plan };
+  const graceEndsAt = unixDate(headers, "x-ratelimit-grace-ends");
+  if (graceEndsAt) notice.graceEndsAt = graceEndsAt;
+  const cardUrl = headers.get("x-card-url");
+  if (cardUrl !== null) notice.cardUrl = cardUrl;
+  const trialEndsAt = unixDate(headers, "x-trial-ends");
+  if (trialEndsAt) notice.trialEndsAt = trialEndsAt;
+  const paymentDueBy = unixDate(headers, "x-payment-due-by");
+  if (paymentDueBy) notice.paymentDueBy = paymentDueBy;
+  return notice;
 }
 
 function parseRateLimit(headers: Headers): RateLimitInfo | undefined {
@@ -514,7 +554,7 @@ function parseRateLimit(headers: Headers): RateLimitInfo | undefined {
 
 /**
  * The API answered with an error status. Notable codes: `invalid_api_key`
- * (401), `account_suspended` / `trial_expired` / `tenant_limit_reached` (403),
+ * (401), `account_suspended` / `tenant_limit_reached` (403),
  * `item_charge_in_progress` / `import_in_progress` (409), `wallet_busy` /
  * `service_busy` (503, retried automatically),
  * `rate_limited` / `hourly_limit_exceeded` / `monthly_quota_exceeded` (429).
@@ -1358,10 +1398,12 @@ export class TokenLedgerClient {
   }
 
   /**
-   * Set when the most recent response said the account has outgrown its
-   * plan: while its one-time grace period runs, or with a refusal by its
-   * plan's limits. Tell whoever runs the account (log it, alert, show it in
-   * your admin page), not your end users.
+   * Set when the most recent response said where the account's plan is
+   * heading: it has outgrown its plan (while its one-time grace period runs,
+   * or with a refusal by its plan's limits), it is on the free trial, or a
+   * payment is due. `cardUrl` is where its owner gives a card. Tell whoever
+   * runs the account (log it, alert, show it in your admin page), not your
+   * end users.
    */
   get upgrade(): UpgradeNotice | undefined {
     return this.#upgrade;

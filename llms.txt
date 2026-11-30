@@ -88,9 +88,20 @@ Follow the rules, use the six functions, and see the README for anything else.
 11. **Tell the account's owner when the plan is too small.** When an
     account outgrows its plan, a one-time 24-hour grace period starts and
     every response points to the next plan: `ledger.upgrade` (and
-    `error.upgrade` on refusals) is `{ plan, graceEndsAt? }`. Pass it on to
-    whoever runs the app: log a warning, send an alert, or show it in the
-    app's admin page. Never show it to the app's end users.
+    `error.upgrade` on refusals) is
+    `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, paymentDueBy? }`. Pass it
+    on to whoever runs the app: log a warning, send an alert, or show it in
+    the app's admin page. Never show it to the app's end users.
+    - **`cardUrl`:** a page where the owner saves a card.
+      - With `plan` `trial` (on the free plan): saving a card starts a 7-day
+        free trial of Scale, and nothing is charged until it ends.
+      - With `plan` `starter` (on the free plan, after a trial): saving a
+        card moves the account to a paid plan and bills it at once.
+    - **`trialEndsAt`:** the trial is running, with a card on file (every
+      trial has one). When it ends, the account moves to `plan`, the smallest
+      plan its traffic fits, and billing starts.
+    - **`paymentDueBy`:** a payment failed. The owner must give a working card
+      at `cardUrl` before then, or the account moves to the free plan.
 12. **Only import when asked.** Use `importCustomers` only when the user is
     moving customers from another billing system.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same

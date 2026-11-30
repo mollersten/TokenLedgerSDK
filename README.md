@@ -614,7 +614,7 @@ Common codes on `TokenLedgerApiError`:
 | --- | --- |
 | 400 | A request the server refuses before acting: `invalid_request` (unknown field or wrong type), `invalid_json`, `missing_idempotency_key`, or `invalid_<field>` such as `invalid_amount` |
 | 401 | `missing_api_key`, `invalid_api_key` |
-| 403 | `account_suspended`, `trial_expired`, `tenant_limit_reached` |
+| 403 | `account_suspended`, `tenant_limit_reached` |
 | 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found` |
 | 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending` |
 | 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow` |
@@ -650,11 +650,11 @@ Limits depend on your plan, and are counted in **actions**:
 
 | Plan | Price | Normal rate | Burst | Reads |
 | --- | --- | --- | --- | --- |
-| Free | $0 | 120 actions an hour | 5 actions a second | 10 a second |
+| Free | $0, no card needed | 120 actions an hour | 5 actions a second | 10 a second |
 | Starter | $19 a month | 2 actions a second | 20 actions a second | 50 a second |
 | Pro | $97 a month | 25 actions a second | 250 actions a second | 250 a second |
 | Scale | $247 a month | 300 actions a second | 1,000 actions a second | 1,000 a second |
-| Trial | 7 days free | as Scale | as Scale | as Scale |
+| Trial | 7 days free, with a card | as Scale | as Scale | as Scale |
 
 Larger custom plans are available.
 
@@ -683,15 +683,59 @@ period starts instead of a refusal.
   - a free account gets `hourly_limit_exceeded` until the next hour.
   - Reads keep working.
 
-`ledger.upgrade` tells you when that happens. Pass it on to whoever runs the
-account (log it, alert, show it in your admin page), not to your end users:
+**From Free to a paid plan:**
+1. **Card:** while a free account is in its grace period (and on refusals
+   after it), responses carry a card link: a Stripe page where the account's
+   owner saves a card. Nothing is charged then.
+2. **Trial:** saving the card starts a 7-day free trial on Scale's limits.
+   That's the only way a trial starts, so every trial has a card on file.
+   During the trial, every response says when it ends and which plan the
+   traffic so far fits.
+3. **Plan:** when the trial ends, the account moves to the smallest plan that
+   fits its trial's traffic, and billing starts. A plan fits when its
+   per-second limits would have let all of the trial's traffic through:
+   - no second above the plan's burst, and
+   - no stretch above its normal rate longer than its burst budget allows
+     (about 36 seconds at the full burst; it refills at the normal rate).
+
+   So a 10-minute job at 20 actions a second fits Pro, not Starter, even if
+   it runs only once a day. If no plan fits, the account goes on Scale.
+   Traffic here is counted as the per-second limits count it, so a charge is
+   one action.
+   Each account gets one trial. A free account that has had one moves to
+   the plan its last 7 days of traffic fit once it gives a card, and is
+   billed from that day.
+- **If a payment fails** (when the trial ends, or a monthly renewal), the
+  account keeps its plan for 48 hours. Responses carry the card link and the
+  deadline, and a new card is charged straight away. If no working card
+  arrives in that time, the account moves to the free plan. It is never
+  locked out.
+
+`ledger.upgrade` tells you all of this. Pass it on to whoever runs the account
+(log it, alert, show it in your admin page), not to your end users:
 
 ```ts
-if (ledger.upgrade) {
-  const { plan, graceEndsAt } = ledger.upgrade;
+const notice = ledger.upgrade;
+if (notice?.paymentDueBy) {
+  console.warn(`TokenLedger: a payment failed. Give a working card at ${notice.cardUrl} before ${notice.paymentDueBy.toISOString()}`);
+} else if (notice?.trialEndsAt) {
+  console.info(`TokenLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
+} else if (notice?.cardUrl) {
+  const what = notice.plan === "trial" ? "start the 7-day free trial" : "move to a paid plan, billed from today";
+  console.warn(`TokenLedger: give a card at ${notice.cardUrl} to ${what}`);
+} else if (notice) {
+  const { plan, graceEndsAt } = notice;
   console.warn(`TokenLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
 }
 ```
+
+| Field | When |
+| --- | --- |
+| `plan` | Always: the plan to move to. During the trial, the plan the traffic so far fits. While a payment is due, the plan being paid for |
+| `graceEndsAt` | While the grace period runs |
+| `cardUrl` | From free: with `plan` `trial`, saving a card starts the trial and nothing is charged until it ends; with `plan` `starter`, the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
+| `trialEndsAt` | During the trial |
+| `paymentDueBy` | While a payment is due |
 
 Errors from plan limits carry the same notice as `error.upgrade`.
 `ledger.rateLimit` shows where a free account stands against its hourly
@@ -836,7 +880,10 @@ Responses carry these headers:
 | `X-RateLimit-Remaining` | Free plan only: actions left this hour |
 | `X-RateLimit-Reset` | Free plan only: when the count resets, as Unix time in seconds |
 | `X-RateLimit-Grace-Ends` | While the one-time grace period runs: when it ends, as Unix time in seconds |
-| `X-Upgrade-To` | During the grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `starter`, `pro`, `scale`, or `paid` for a custom plan) |
+| `X-Upgrade-To` | During the grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `starter`, `pro`, `scale`, or `paid` for a custom plan). During the trial: the plan the traffic so far fits, which the account moves to when the trial ends. While a payment is due: the plan being paid for |
+| `X-Card-Url` | A web page where the account's owner gives a card (Stripe Checkout). Sent from free: with `X-Upgrade-To: trial`, saving a card starts the free trial and nothing is charged until it ends; with `X-Upgrade-To: starter` the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
+| `X-Trial-Ends` | During the trial: when it ends, as Unix time in seconds |
+| `X-Payment-Due-By` | A payment failed: give a working card at `X-Card-Url` before this time (Unix seconds), or the account moves to the free plan |
 
 ### `POST /v1/credits/grant`
 
