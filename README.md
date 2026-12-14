@@ -232,7 +232,7 @@ const email = await ledger.chargeOnce("cus_123", `email:${personId}`, 1, () => l
 | `customerId` | Your id for the customer |
 | `itemKey` | Names exactly one thing they buy, such as `email:${personId}` |
 | `credits` | What it costs |
-| `produce` | Your function that makes the item. It gets `{ alreadyCharged, chargeId }`; `chargeId` is the id for [`refund`](#refund). |
+| `produce` | Your function that makes the item. It gets `{ alreadyCharged, chargeId }`. `chargeId` is the id for [`refund`](#refund): this charge's, or for an item already owned, the charge that paid for it (`null` if that purchase was imported). |
 
 **Returns** whatever `produce` returns. The customer is charged only once
 `produce` succeeds. If it throws, nothing is charged and the error is
@@ -327,17 +327,25 @@ await ledger.refund("cus_123", chargeId, { credits: 10 });    // or part
   spent expiring ones.
 - **Items:** a refunded `chargeOnce` charge leaves the customer owning the
   item, unless you pass `revokeItem: true`. Then asking for it again charges
-  again. `revokeItem` also works on its own after a full refund.
+  again. After a full refund, `refund(customerId, chargeId, { revokeItem: true })`
+  with no `credits` takes the item back on its own, or throws
+  `item_not_owned` if it's no longer owned through that charge. Give that call
+  its own `idempotencyKey` (such as `revoke:${orderId}`). If you keep your own
+  list of unlocked items, remove it there too.
 - **Safe to repeat** with the same `idempotencyKey`, such as
-  `refund:${orderId}`, for 7 days. Record refunds in your own database too if
-  a retry could come later.
+  `refund:${orderId}` for an order's one full refund, for 7 days. Give each
+  partial refund its own key: the same key with another amount throws
+  `idempotency_key_mismatch`. Record refunds in your own database too if a
+  retry could come later.
 - **Not counted** toward the hourly limit.
 
-**Throws** `TokenLedgerApiError` with `refund_exceeds_charge` (422) when less
-is left to refund than you asked for, `charge_not_refundable` (409) for a
-charge that never completed, `not_an_item_charge` (422) for `revokeItem` on a
-plain charge, and `reservation_not_found` (404) for another customer's
-charge id.
+**Throws** `TokenLedgerApiError` with:
+- `refund_exceeds_charge` (422): less is left to refund than you asked for;
+- `item_not_owned` (422): a revoke whose item is no longer owned through that
+  charge;
+- `charge_not_refundable` (409): a charge that never completed;
+- `not_an_item_charge` (422): `revokeItem` on a plain charge;
+- `reservation_not_found` (404): another customer's charge id.
 
 **Optional settings:** `credits`, `revokeItem`, `reason`, `metadata`,
 `idempotencyKey`.
@@ -706,6 +714,12 @@ Common codes on `TokenLedgerApiError`:
   was refused with that key is still refused after a top-up. Use a new key for
   a new attempt. Keys are remembered for 7 days, longer than payment
   providers retry a webhook (Stripe: up to 3 days).
+- **Same key at the same moment:** two calls with the same key and customer
+  at once (duplicate webhooks, a double click) are taken one at a time: the
+  later one waits for the first and gets its answer. Nothing is applied
+  twice. If a customer's wallet stays busy for over 10 seconds, a call can
+  still fail with `wallet_busy` (503) after the client's retries; retrying
+  with the same key is safe.
 - **Timeouts:** `timeoutMs` (default 10 seconds) limits each attempt,
   including reading the response. Import requests get up to 5 minutes.
 - **Cancelling:** pass `{ signal }` to cancel a call with an
@@ -781,9 +795,12 @@ period starts instead of a refusal.
 The client tells you all of this. Pass `onUpgrade` when you create it, and
 pass each notice on to whoever runs the account (log it, alert, show it in
 your admin page), not to your end users. The client calls it once for each
-distinct notice, whether the call that brought it succeeded or failed, and
-ignores what it throws. Each client remembers only its own last notice, so with
-several servers each may report the same notice once.
+distinct notice, whether the call that brought it succeeded or failed.
+`onUpgrade` may be async: the client doesn't wait for it, and ignores what it
+throws or rejects with. In serverless functions, work left running after the
+response may be cut off, so keep it quick or use the platform's `waitUntil`.
+Each client remembers only its own last notice, so with several servers each
+may report the same notice once. The dates in a notice are `Date` objects.
 
 ```ts
 import { TokenLedgerClient, type UpgradeNotice } from "tokenledger-sdk";

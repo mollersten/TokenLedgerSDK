@@ -48,16 +48,18 @@ else. The code samples below follow the rules; copy their shape.
      client sends. Otherwise one user can spend another user's credits. In a
      team product, check that the signed-in user belongs to the organisation
      before charging it.
-   - **Names:** the seven functions call it `customerId`, `importCustomers`
-     calls it `id`, and the full API and the HTTP API call it `tenantId` /
+   - **Names:** `importCustomers` calls it `id`, the other six functions call
+     it `customerId`, and the full API and the HTTP API call it `tenantId` /
      `tenant_id`. They are all the same id.
 5. **Use the seven functions below.** Use the rest of the SDK only when they
    can't do what's needed.
 6. **Make event-driven grants and charges safe to repeat.** Pass an
    `idempotencyKey` built from the event's id: `signup:${userId}` for a signup
    bonus, the payment id for a top-up, the order id for an order charged with
-   `charge` (not `meter`; see rule 7), `refund:${orderId}` for a refund. A
-   retry, or a duplicate webhook, then can't grant, charge or refund twice.
+   `charge` (not `meter`; see rule 7), `refund:${orderId}` for an order's
+   one full refund, or the refund's own id (`refund:${refundId}`) when an
+   order can have several partial refunds. A retry, or a duplicate webhook,
+   then can't grant, charge or refund twice.
    - **The server remembers a key for 7 days.** A webhook can still come
      later than that (replayed by hand, say). So for webhooks, also record in
      the app's database which payment ids were credited, in this order:
@@ -83,7 +85,13 @@ else. The code samples below follow the rules; copy their shape.
      checkout, and always credit that customer.
    - **A repeat with the same key answers with the first call's result,** so a
      repeated `addCredits` returns the balance from that time, not the current
-     one.
+     one. That holds for repeats at the same moment too (duplicate webhooks
+     milliseconds apart, a double click): the server takes them one at a
+     time per customer, and the later one waits for the first, then gets its
+     answer. Nothing is applied twice. If one customer's wallet stays too
+     busy (many writes at once for over 10 seconds), a call can still fail
+     with `wallet_busy` (503) after the client's retries: answer it as in
+     rule 8, and a later retry with the same key is safe.
    - **A failed signup grant:** if the grant fails, for example because the
      network is down, don't fail the signup. Record in the app's database
      whether the grant went through. Until it has, retry the same
@@ -118,10 +126,15 @@ else. The code samples below follow the rules; copy their shape.
      second reason not to set `ttlSeconds` far higher than needed.
    - **Orders and retries:** don't pass `meter` an `idempotencyKey`. A
      `meter` that failed usually charged nothing, so it can just run again.
-     For work that belongs to an order, record the order as `in_progress`
-     before `meter`, set a `workRan` flag as the first thing inside `work`,
-     and decide afterwards:
-     - `meter` resolved: mark the order `done` and store the charge id;
+     For work that belongs to an order, move the order to `in_progress`
+     before `meter` with one atomic update that only succeeds for the
+     signed-in user's own order (rule 4) and only from `pending` or
+     `retryable`, and stop if it fails: otherwise a duplicate request runs
+     and charges the order twice, or another user runs it. Set a `workRan` flag as the first thing
+     inside `work`, and decide afterwards:
+     - `meter` resolved: the customer was charged. Mark the order `done` and
+       store the charge id, outside the `catch` that decides retries, so a
+       failed database write can never mark a charged order retryable;
      - it threw and `workRan` is still false: nothing ran and nothing was
        charged (no credits, rate limit, bad key, network), so it can be
        retried;
@@ -130,6 +143,10 @@ else. The code samples below follow the rules; copy their shape.
      - anything else after the work ran (`TokenLedgerNetworkError`, another
        TokenLedger error): the charge may have gone through. Mark it
        `needs_review` and don't retry it automatically.
+
+     An order left `in_progress` by a crash is never retried automatically:
+     a scheduled check or a human resolves it (its hold expires by itself,
+     so nothing stays held).
 
      `processOrder` below shows this.
 8. **Handle `InsufficientCreditsError`.** Answer with HTTP 402 and a clear
@@ -163,16 +180,23 @@ else. The code samples below follow the rules; copy their shape.
       second, and 10 reads a second, and going over starts the account's
       one-time 24-hour grace period (rule 11).
     - **Balances:** `getBalance` doesn't count as an action, so the app can
-      show the balance after each action. `addCredits`, `charge` and `refund`
-      already return the new balance; use that instead of asking again.
+      show the balance after each action. `addCredits` and `refund` return
+      the new balance, and `charge` returns `{ balance, chargeId }`; use that
+      instead of asking again.
 11. **Tell the account's owner when the plan needs attention.** When an
     account outgrows its plan, a one-time 24-hour grace period starts and
     responses carry an upgrade notice:
     `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, paymentDueBy? }`. Pass
     `onUpgrade` when creating the client (see Install and set up): the client
     calls it once for each distinct notice, whether the call that brought it
-    succeeded or failed. What `onUpgrade` throws is ignored, so it can't
-    break a request.
+    succeeded or failed. `graceEndsAt`, `trialEndsAt` and `paymentDueBy` are
+    `Date` objects; `plan` and `cardUrl` are strings.
+    - **Async is fine, but not awaited:** `onUpgrade` may return a promise.
+      The client doesn't wait for it, and ignores what it throws or rejects
+      with, so it can't break a request. In a serverless or edge
+      function, work still running after the response is sent may be cut
+      off: keep `onUpgrade` quick (a log line), or hand the alert to the
+      platform's `waitUntil` or a background queue.
     - **Who sees it:** whoever runs the app, never its end users. Log a
       warning, send an alert, or show it on the app's admin page, through a
       private channel: `cardUrl` lets whoever has it give the account a card.
@@ -216,20 +240,30 @@ export const ledger = new TokenLedgerClient({
   apiKey,
   // Tell whoever runs the app when the TokenLedger plan needs attention
   // (rule 11): with whatever the app already uses to reach its operators.
-  onUpgrade: (notice) =>
-    alertOwner(
+  onUpgrade: (notice) => {
+    const message =
       `TokenLedger notice (plan: ${notice.plan}).` +
-        (notice.cardUrl ? ` Save a card at ${notice.cardUrl}.` : "") +
-        (notice.graceEndsAt ? ` Grace period ends ${notice.graceEndsAt.toISOString()}.` : "") +
-        (notice.paymentDueBy ? ` A payment failed; fix it by ${notice.paymentDueBy.toISOString()}.` : "") +
-        (notice.trialEndsAt ? ` The trial ends ${notice.trialEndsAt.toISOString()}.` : ""),
-    ),
+      (notice.cardUrl ? ` Save a card at ${notice.cardUrl}.` : "") +
+      (notice.graceEndsAt ? ` Grace period ends ${notice.graceEndsAt.toISOString()}.` : "") +
+      (notice.paymentDueBy ? ` A payment failed; fix it by ${notice.paymentDueBy.toISOString()}.` : "") +
+      (notice.trialEndsAt ? ` The trial ends ${notice.trialEndsAt.toISOString()}.` : "");
+    // Logged first, synchronously: the client reports each notice once, so
+    // if the alert below fails or is cut off, the log still has it (the
+    // message holds the card link, so keep logs private). An app with no
+    // alerting channel can stop here and drop the whole return statement.
+    console.warn(message);
+    // Works whether alertOwner is async or not, and never throws.
+    return Promise.resolve()
+      .then(() => alertOwner(message))
+      .catch((error) => console.error("TokenLedger notice alert failed", error));
+  },
 });
 ```
 
-`alertOwner` is whatever the app already uses to reach its operators (email,
-Slack, or `console.warn` if it has nothing else); never send upgrade notices
-to end users.
+`alertOwner` is whatever the app already uses to reach its operators, such as
+email or Slack, async or not. With nothing else, drop the whole `return`
+statement that calls it: the `console.warn` already logs the notice. Never send upgrade notices to end
+users.
 
 The client talks to the hosted API at `https://tokenledger-api.fly.dev` by
 default. It retries network errors and busy responses by itself. Every
@@ -286,6 +320,9 @@ order.
   charges for an item only the first time a customer gets it; after that it's
   free.
   - `produce` makes the item and receives `{ alreadyCharged, chargeId }`.
+    `chargeId` is a `string | null`: this charge's id; for an item already
+    owned, the earlier charge that paid for it; `null` when that purchase
+    was imported (there is no charge to refund).
   - An item the customer already owns is free, even with a balance of 0:
     `produce` runs again with `alreadyCharged: true`. That run is free for
     the customer but not for the app, so if making the item costs money
@@ -316,18 +353,30 @@ order.
     expiring ones.
   - `revokeItem: true` also takes back the item a `chargeOnce` charge paid
     for, so asking for it again charges again. Without it, the customer
-    keeps the item. It also works on its own after a full refund.
-  - Pass `idempotencyKey` (such as `refund:${orderId}`) so a retried refund
-    can't refund twice. The server remembers it for 7 days, so also record
-    in the app's database that the order was refunded, and check that
-    first, as `refundOrder` below does.
+    keeps the item. If the app keeps its own table of unlocked items (as
+    `findEmail` below does), remove `(customerId, itemKey)` from it too.
+  - **Revoking after a full refund:** call
+    `refund(customerId, chargeId, { revokeItem: true })` with no `credits`.
+    It gives back 0 credits and takes the item back, or throws
+    `item_not_owned` if the item is no longer owned through that charge
+    (already revoked, bought again, or past its retention). Give it its own
+    `idempotencyKey`, such as `revoke:${orderId}`: reusing the refund's key
+    throws `idempotency_key_mismatch`. A retry that gets `item_not_owned`
+    means it was already revoked.
+  - Pass `idempotencyKey` so a retried refund can't refund twice:
+    `refund:${orderId}` for an order's one full refund, or a new id per
+    refund if an order can have several partial refunds (the same key with
+    a different amount throws `idempotency_key_mismatch`). The server
+    remembers it for 7 days, so also record in the app's database that the
+    refund was made, and check that first, as `refundOrder` below does.
   - Only the account's own decisions should trigger a refund (an admin
     action, a cancelled order, a payment provider's refund webhook verified
     as in rule 6), never a request an end user can send freely.
 
   **Throws** `TokenLedgerApiError`: `refund_exceeds_charge` when nothing (or
-  less than asked) is left to refund, `charge_not_refundable` when the
-  charge never completed, `reservation_not_found` for another customer's
+  less than asked) is left to refund, `item_not_owned` for a revoke whose
+  item is no longer owned through that charge, `charge_not_refundable` when
+  the charge never completed, `reservation_not_found` for another customer's
   charge id.
 - `importCustomers([{ id, credits?, owns? }])` moves customers from another
   system. Pass any number of customers: the client sends them 100 at a
@@ -425,6 +474,35 @@ export async function paymentWebhook(rawBody: string, signature: string): Promis
   return new Response("ok");
 }
 
+// A fixed price at checkout, once per order even if the request is retried:
+// the app's own record guards it, and the key covers a crash or a double
+// click in between (rule 6). `charge` returns the new balance and the charge
+// id: keep the id with the order, to refund it later.
+export async function checkout(userId: string, orderId: string): Promise<Response> {
+  // The order must be this user's (rule 4): `userId` is from the session.
+  const order = await db.getOrderForUser(orderId, userId);
+  if (!order) return Response.json({ error: "order_not_found" }, { status: 404 });
+  if (order.paid) return Response.json({ error: "order_already_paid" }, { status: 409 });
+  let charged: { balance: number; chargeId: string };
+  try {
+    charged = await ledger.charge(userId, 10, { feature: "order", idempotencyKey: `order:${orderId}` });
+  } catch (error) {
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
+    throw error;
+  }
+  // Charged. UPDATE ... SET paid = true, charge_id = $2 WHERE id = $1 AND NOT
+  // paid: safe when a double click gets here twice. If it fails, the order
+  // isn't marked paid yet, so answer 503 and let the client retry now: the
+  // retry replays the same charge (same key, within 7 days) and marks it.
+  try {
+    await db.markOrderPaid(orderId, { chargeId: charged.chargeId });
+  } catch (error) {
+    console.error("order charged but not marked paid yet", { orderId, chargeId: charged.chargeId, error });
+    return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+  }
+  return Response.json({ balance: charged.balance });
+}
+
 // A paid action that can fail: charged only if it succeeds, at a fixed
 // price of 5 credits. `userId` comes from the signed-in session (rule 4).
 export async function createReport(userId: string, input: ReportInput): Promise<Response> {
@@ -440,19 +518,25 @@ export async function createReport(userId: string, input: ReportInput): Promise<
 // An order whose work is metered, with its charge id kept for refunds, and
 // a safe answer to "can this be retried?" (rule 7).
 export async function processOrder(userId: string, orderId: string): Promise<Response> {
-  await db.setOrderStatus(orderId, "in_progress");
+  // One atomic update (UPDATE ... SET status = 'in_progress' WHERE id = $1
+  // AND user_id = $2 AND status IN ('pending', 'retryable')): false if the
+  // order isn't this user's (rule 4), another request has it, or it's done
+  // or awaiting review, so it can't be charged twice or run for someone
+  // else. (A done order could answer with its stored result instead.)
+  if (!(await db.startOrder(orderId, userId))) {
+    return Response.json({ error: "order_already_processed" }, { status: 409 });
+  }
   let workRan = false;
   let chargeId = "";
+  let output: string;
   try {
-    const output = await ledger.meter(userId, 20, async (use, hold) => {
+    output = await ledger.meter(userId, 20, async (use, hold) => {
       workRan = true;
       chargeId = hold.chargeId;
       const { result, creditsUsed } = await fulfilOrder(orderId);
       use(Math.min(20, creditsUsed));
       return result;
     });
-    await db.completeOrder(orderId, { chargeId });
-    return Response.json(output);
   } catch (error) {
     const nothingCharged =
       !workRan ||
@@ -463,14 +547,28 @@ export async function processOrder(userId: string, orderId: string): Promise<Res
     if (isLedgerError(error)) return ledgerErrorResponse(error);
     throw error;
   }
+  // Charged. If recording it fails, the order stays "in_progress", which is
+  // never retried automatically, and the customer still gets the result.
+  await db
+    .completeOrder(orderId, { chargeId })
+    .catch((error) => console.error("order charged but not marked done; fix by hand", { orderId, chargeId, error }));
+  return Response.json(output);
 }
 
-// Refund a cancelled order, by the charge id stored with it. Safe to repeat,
-// even after the server has forgotten the key (rule 6).
+// Refund a cancelled order in full, by the charge id stored with it. Safe to
+// repeat, even after the server has forgotten the key (rule 6). An order with
+// several partial refunds needs a key per refund instead.
 export async function refundOrder(orderId: string): Promise<void> {
   const order = await db.getOrder(orderId); // the app's own record, not user input
   if (order.refunded) return;
-  await ledger.refund(order.userId, order.chargeId, { reason: `order ${orderId} cancelled`, idempotencyKey: `refund:${orderId}` });
+  try {
+    await ledger.refund(order.userId, order.chargeId, { reason: `order ${orderId} cancelled`, idempotencyKey: `refund:${orderId}` });
+  } catch (error) {
+    // Nothing left to refund: the order cost 0 credits (`use(0)`), or an
+    // earlier attempt refunded it and crashed before recording it. Either
+    // way it's done.
+    if (!(error instanceof TokenLedgerApiError && error.code === "refund_exceeds_charge")) throw error;
+  }
   await db.markOrderRefunded(orderId);
 }
 
@@ -514,7 +612,12 @@ export async function findEmail(userId: string, personId: string): Promise<Respo
       await db.cacheEmail(personId, found).catch((error) => console.warn("email cache write failed", error));
       return found;
     });
-    if (email !== null) await db.recordUnlockedEmail(userId, personId); // for listing
+    if (email !== null) {
+      // For listing; it runs on repeat lookups too, so make it an
+      // INSERT ... ON CONFLICT DO NOTHING. The customer has paid by now: a
+      // failed write must not cost them the email.
+      await db.recordUnlockedEmail(userId, personId).catch((error) => console.warn("unlock not recorded", { userId, personId, error }));
+    }
     return Response.json({ email });
   } catch (error) {
     if (isLedgerError(error)) return ledgerErrorResponse(error);
@@ -556,6 +659,8 @@ export async function balanceOf(userId: string): Promise<Response> {
     than retrying in a loop;
   - `refund_exceeds_charge` (422): `refund` asked for more than is left to
     refund on that charge;
+  - `item_not_owned` (422): `refund` with `revokeItem` alone, on a charge
+    whose item is no longer owned through it;
   - `charge_not_refundable` (409): `refund` named a charge that never
     completed;
   - `reservation_not_found` (404): the charge id isn't one of this
@@ -564,7 +669,10 @@ export async function balanceOf(userId: string): Promise<Response> {
     account. Wait for them to finish, then run the next;
   - `idempotency_key_mismatch` (422): the `idempotencyKey` was already used
     for this customer with different arguments. It's a bug in how keys are
-    built: each key must belong to exactly one event and amount.
+    built: each key must belong to exactly one event and amount;
+  - `wallet_busy`, `service_busy` or `timeout` (503): one customer's wallet,
+    or the server, stayed too busy. The client already retried. Answer with a 503
+    (rule 8); a later retry with the same key is safe.
 - `TokenLedgerNetworkError`: the API couldn't be reached, after the automatic
   retries.
 
