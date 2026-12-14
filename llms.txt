@@ -339,8 +339,9 @@ order.
     `email:${personId}`.
   - TokenLedger can't list what a customer owns. If the app shows "unlocked"
     items, record `(customerId, itemKey)` in its own database after
-    `chargeOnce` resolves with a charged or owned item, and render from that
-    (see the actions note below).
+    `chargeOnce` resolves with a charged or owned item, and render from that.
+    It can also serve repeat requests from that record without calling
+    `chargeOnce` (see "Repeat requests" below).
 
   **Returns** what `produce` returns. **Throws** `InsufficientCreditsError`
   before calling `produce` when the item isn't owned yet and the customer
@@ -354,7 +355,8 @@ order.
   - `revokeItem: true` also takes back the item a `chargeOnce` charge paid
     for, so asking for it again charges again. Without it, the customer
     keeps the item. If the app keeps its own table of unlocked items (as
-    `findEmail` below does), remove `(customerId, itemKey)` from it too.
+    `findEmail` below does), delete that row first, then refund (see
+    "Repeat requests").
   - **Revoking after a full refund:** call
     `refund(customerId, chargeId, { revokeItem: true })` with no `credits`.
     It gives back 0 credits and takes the item back, or throws
@@ -403,6 +405,20 @@ limit, so a charge that has started always completes.
 Because an owned item still costs an action, don't call `chargeOnce` to
 render pages or lists. Call it when the user asks for the item, and show
 what they already have from the app's own records.
+
+**Repeat requests:** when the app's own records already show the customer
+unlocked the item (as `findEmail` below records it), it can serve the item
+from them without calling `chargeOnce` at all. That costs no action, which
+matters on the free plan's 120 an hour. The app's records then decide who
+has access, so keep them in step with TokenLedger:
+- key the rows the way the item is keyed: the customer, the `chargeOnce`
+  feature and the `itemKey`;
+- before a `refund` with `revokeItem: true`, delete the row first, then
+  refund: if the refund then fails, the customer at worst pays again,
+  instead of keeping free access;
+- only while owned items never expire: if `itemRetentionDays` in
+  `ledger.getSettings()` is set (the owner can set it at any time), don't
+  serve from the app's records; call `chargeOnce` every time instead.
 
 ## Common patterns
 
@@ -600,8 +616,13 @@ export async function summarize(userId: string, text: string): Promise<Response>
 // pays for each upstream lookup once; each user still pays for the item.
 // (If the lookup returns personal data, a cache shared across customers may
 // need the owner's OK.) Call this when the user asks for the email, not on
-// page renders; list what a user unlocked from `unlockedEmails`.
+// page renders; list what a user unlocked from the app's own records.
 export async function findEmail(userId: string, personId: string): Promise<Response> {
+  // Already unlocked by this user: served from the app's own records, with no
+  // TokenLedger call (see "Repeat requests": revoking the item deletes the row
+  // first, and with `itemRetentionDays` set, skip this and always charge once).
+  const unlocked = await db.getUnlockedEmail(userId, personId);
+  if (unlocked != null) return Response.json({ email: unlocked });
   try {
     const email = await ledger.chargeOnce<string | null>(userId, `email:${personId}`, 1, async () => {
       const cached = await db.getCachedEmail(personId);
@@ -613,10 +634,10 @@ export async function findEmail(userId: string, personId: string): Promise<Respo
       return found;
     });
     if (email !== null) {
-      // For listing; it runs on repeat lookups too, so make it an
-      // INSERT ... ON CONFLICT DO NOTHING. The customer has paid by now: a
-      // failed write must not cost them the email.
-      await db.recordUnlockedEmail(userId, personId).catch((error) => console.warn("unlock not recorded", { userId, personId, error }));
+      // For listing and repeat requests; two first requests at once can both
+      // get here, so make it an INSERT ... ON CONFLICT DO NOTHING. The
+      // customer has paid by now: a failed write must not cost them the email.
+      await db.recordUnlockedEmail(userId, personId, email).catch((error) => console.warn("unlock not recorded", { userId, personId, error }));
     }
     return Response.json({ email });
   } catch (error) {

@@ -263,6 +263,14 @@ case `produce` doesn't run.
 See [Charge once per item](#charge-once-per-item) for how racing requests are
 handled and how to choose an `itemKey`.
 
+**Repeat requests:** every `chargeOnce` call counts as an action, even for an
+item the customer already owns. If you keep your own record of what each
+customer unlocked, you can serve repeats from it without calling
+`chargeOnce`. Key it like the item (customer, feature, `itemKey`), and delete
+an entry before a [`refund`](#refund) that takes the item back. Only do this
+while `itemRetentionDays` is unset (see `getSettings`): with it set, call
+`chargeOnce` every time.
+
 ### `importCustomers`
 
 Optional. If your customers already have credits or purchases in another
