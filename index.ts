@@ -4,11 +4,15 @@
  * Most apps need only these, one call each:
  *
  *   addCredits(tenantId, credits)                     → new balance
- *   charge(tenantId, credits)                         → new balance
+ *   charge(tenantId, credits)                         → { balance, chargeId }
  *   getBalance(tenantId)                              → balance
  *   meter(tenantId, maxCredits, work)                 → what `work` returns
  *   chargeOnce(tenantId, itemKey, credits, produce)   → what `produce` returns
  *   importCustomers(customers)                        → { imported, failed, … }
+ *   refund(tenantId, chargeId)                        → new balance
+ *
+ * A test key (`tl_test_…`) reaches the account's test data instead of the
+ * real customers: same code, separate balances, never billed.
  *
  * Zero runtime dependencies: uses the platform's `fetch`, `AbortController`
  * and `crypto.randomUUID` (Node 20+, Deno, Bun, modern browsers).
@@ -33,7 +37,9 @@ export type LedgerEntryType =
   | "RELEASE"
   | "EXPIRE"
   /** Credits left in a bucket when it expired (or returned to it after). */
-  | "CREDIT_EXPIRE";
+  | "CREDIT_EXPIRE"
+  /** Credits given back for a committed charge (see `refund`). */
+  | "REFUND";
 
 export type ReservationStatus = "PENDING" | "COMMITTED" | "RELEASED" | "EXPIRED";
 
@@ -57,8 +63,24 @@ export interface TokenLedgerClientOptions {
    * it to reach another server, e.g. `http://127.0.0.1:8080` for a local one.
    */
   baseUrl?: string;
-  /** Secret API key (`tl_live_…`). Keep it server-side; never ship it to browsers. */
+  /**
+   * Secret API key. Keep it server-side; never ship it to browsers. A live
+   * key (`tl_live_…`) reaches the real customers; a test key (`tl_test_…`)
+   * reaches the account's separate test data, never billed, with fixed
+   * limits.
+   */
   apiKey: string;
+  /**
+   * Called when a response carries an upgrade notice (the account outgrew
+   * its plan, a trial is running, or a payment is due) and it differs from
+   * the last one this client passed on (responses without a notice don't
+   * count, so a notice that comes and goes is reported once). Tell whoever runs the app (log it,
+   * alert, show it in an admin page), never end users. It runs after the
+   * response is handled; what it throws or rejects with is ignored. Each
+   * client remembers only its own last notice, so several servers may each
+   * report the same one once.
+   */
+  onUpgrade?: (notice: UpgradeNotice) => void | Promise<void>;
   /** Extra headers sent with every request. */
   headers?: Record<string, string>;
   /** Custom fetch implementation. Defaults to `globalThis.fetch`. */
@@ -77,7 +99,7 @@ export interface RequestOptions {
    * A key replays the first answer it got, including refusals: a reserve
    * that got `insufficient_credits` answers the same with that key even
    * after a top-up. Use a new key for a new attempt. Keys are remembered for
-   * 24 hours; `chargeOnce` doesn't rely on them (an owned item stays owned).
+   * 7 days; `chargeOnce` doesn't rely on them (an owned item stays owned).
    */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -151,6 +173,8 @@ export interface ReserveDenied {
   error: "insufficient_credits";
   availableCredits: number;
   requestedCredits: number;
+  /** The upgrade notice that came with the refusal, if any. */
+  upgrade?: UpgradeNotice;
 }
 
 export type ReserveResult = ReserveAllowed | ReserveDenied;
@@ -243,6 +267,8 @@ export interface CreditHoldOptions extends ReserveParams {
 
 export interface CreditHold {
   reservationId: string;
+  /** The id to pass to `refund` once the charge is committed (the same as `reservationId`). */
+  chargeId: string;
   tenantId: string;
   feature: string;
   estimateCredits: number;
@@ -316,6 +342,11 @@ export interface ChargeOnceItem {
    * when the purchase was imported from another system).
    */
   reservationId: string | null;
+  /**
+   * The id to pass to `refund`: of this charge, or of the earlier one that
+   * paid for the item (`null` when the purchase was imported).
+   */
+  chargeId: string | null;
   /** Aborted when the hold's TTL elapses; pass it to your upstream calls. */
   signal: AbortSignal;
 }
@@ -595,8 +626,8 @@ export class TokenLedgerApiError extends Error {
 export class InsufficientCreditsError extends TokenLedgerApiError {
   readonly availableCredits: number;
 
-  constructor(body: unknown) {
-    super(402, body);
+  constructor(body: unknown, upgrade?: UpgradeNotice) {
+    super(402, body, undefined, undefined, upgrade);
     this.name = "InsufficientCreditsError";
     const record = isRecord(body) ? body : {};
     this.availableCredits = typeof record.available_credits === "number" ? record.available_credits : 0;
@@ -628,6 +659,25 @@ export interface AddCreditsOptions {
    * adds the credits once. Use something that names the top-up, such as an
    * invoice id.
    */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface ChargeResult {
+  /** The customer's balance after the charge. */
+  balance: number;
+  /** Pass it to `refund` to give the charge back. Store it with the order. */
+  chargeId: string;
+}
+
+export interface RefundOptions {
+  /** How much to give back. Default: everything not refunded yet. */
+  credits?: number;
+  /** Also take back the item a `chargeOnce` charge paid for. */
+  revokeItem?: boolean;
+  reason?: string;
+  metadata?: Metadata;
+  /** Makes the refund safe to repeat, e.g. `refund:${orderId}`. */
   idempotencyKey?: string;
   signal?: AbortSignal;
 }
@@ -711,6 +761,8 @@ type Json = Record<string, unknown>;
 interface RawResponse {
   status: number;
   body: Json;
+  /** The upgrade notice of this response (not the client's latest). */
+  upgrade: UpgradeNotice | undefined;
 }
 
 export class TokenLedgerClient {
@@ -722,6 +774,9 @@ export class TokenLedgerClient {
   readonly #retryDelayMs: number;
   #rateLimit: RateLimitInfo | undefined;
   #upgrade: UpgradeNotice | undefined;
+  readonly #onUpgrade: ((notice: UpgradeNotice) => void | Promise<void>) | undefined;
+  #lastUpgrade: string | undefined;
+  readonly #testMode: boolean;
 
   constructor(options: TokenLedgerClientOptions) {
     // An empty string is a mistake (say, an unset env var), not a request for
@@ -739,6 +794,34 @@ export class TokenLedgerClient {
     this.#timeoutMs = options.timeoutMs ?? 10_000;
     this.#maxRetries = Math.max(0, options.maxRetries ?? 2);
     this.#retryDelayMs = options.retryDelayMs ?? 200;
+    this.#onUpgrade = options.onUpgrade;
+    this.#testMode = options.apiKey.startsWith("tl_test_");
+  }
+
+  /** True with a test key (`tl_test_…`): calls reach the account's test data. */
+  get testMode(): boolean {
+    return this.#testMode;
+  }
+
+  /**
+   * Pass a new upgrade notice to `onUpgrade`, once per distinct notice. A
+   * response without one doesn't reset this, so a notice that comes and goes
+   * (on refusals only, say) is reported once, not each time it reappears.
+   */
+  #noteUpgrade(notice: UpgradeNotice | undefined): void {
+    const onUpgrade = this.#onUpgrade;
+    if (!notice || !onUpgrade) return;
+    const fingerprint = JSON.stringify(notice);
+    if (fingerprint === this.#lastUpgrade) return;
+    this.#lastUpgrade = fingerprint;
+    // After the current response is handled, and never into the caller's way.
+    queueMicrotask(() => {
+      try {
+        Promise.resolve(onUpgrade(notice)).catch(() => {});
+      } catch {
+        // ignored: see `onUpgrade`
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -762,13 +845,14 @@ export class TokenLedgerClient {
   }
 
   /**
-   * Take credits from a customer's balance. Returns their new balance.
+   * Take credits from a customer's balance. Returns their new balance and
+   * the charge's id, which `refund` takes to give it back.
    *
    * @example
-   * await ledger.charge("cus_123", 5); // → 995
+   * const { balance, chargeId } = await ledger.charge("cus_123", 5); // balance → 995
    * @throws InsufficientCreditsError when the balance is too low; nothing is charged.
    */
-  async charge(tenantId: string, credits: number, options: ChargeOptions = {}): Promise<number> {
+  async charge(tenantId: string, credits: number, options: ChargeOptions = {}): Promise<ChargeResult> {
     if (!Number.isSafeInteger(credits) || credits <= 0) {
       throw new TypeError(`charge: credits must be a positive whole number, got ${String(credits)}`);
     }
@@ -782,7 +866,43 @@ export class TokenLedgerClient {
       { tenantId, reservationId: hold.reservationId, actualCreditsUsed: credits, metadata },
       { idempotencyKey: `${hold.reservationId}:commit` },
     );
-    return commit.availableCredits;
+    return { balance: commit.availableCredits, chargeId: hold.reservationId };
+  }
+
+  /**
+   * Give back all or part of an earlier charge: the `chargeId` from `charge`,
+   * or from the `hold` of `meter` or the item of `chargeOnce`. Returns the new
+   * balance. The credits come back as permanent credits, and never more than
+   * the charge took in total. Pass `revokeItem: true` to also take back the
+   * item a `chargeOnce` charge paid for, so asking for it again charges again.
+   * Safe to repeat with the same `idempotencyKey` (default: a new one per
+   * call, reused by the client's own retries).
+   *
+   * @example
+   * const { chargeId } = await ledger.charge("cus_123", 30);
+   * await ledger.refund("cus_123", chargeId); // → the balance before the charge
+   * @throws TokenLedgerApiError `refund_exceeds_charge` (422) when more is asked
+   *   than is left to refund, `charge_not_refundable` (409) when the charge
+   *   isn't committed, `reservation_not_found` (404) for another customer's id.
+   */
+  async refund(tenantId: string, chargeId: string, options: RefundOptions = {}): Promise<number> {
+    const { credits, revokeItem, reason, metadata, idempotencyKey, signal } = options;
+    if (credits !== undefined && (!Number.isSafeInteger(credits) || credits <= 0)) {
+      throw new TypeError(`refund: credits must be a positive whole number, got ${String(credits)}`);
+    }
+    const { body } = await this.#post(
+      "/v1/credits/refund",
+      stripUndefined({
+        tenant_id: tenantId,
+        reservation_id: chargeId,
+        credits,
+        revoke_item: revokeItem,
+        reason,
+        metadata,
+      }),
+      { idempotencyKey, signal },
+    );
+    return num(body.available_credits);
   }
 
   /**
@@ -934,7 +1054,7 @@ export class TokenLedgerClient {
    * `{ allowed: false }` (instead of throwing) when the balance is too low.
    */
   async reserve(params: ReserveParams, options: RequestOptions = {}): Promise<ReserveResult> {
-    const { status, body } = await this.#post(
+    const { status, body, upgrade } = await this.#post(
       "/v1/credits/reserve",
       {
         tenant_id: params.tenantId,
@@ -952,6 +1072,7 @@ export class TokenLedgerClient {
         error: "insufficient_credits",
         availableCredits: num(body.available_credits),
         requestedCredits: num(body.requested_credits),
+        ...(upgrade ? { upgrade } : {}),
       };
     }
     return {
@@ -1068,6 +1189,7 @@ export class TokenLedgerClient {
     try {
       outcome = await callback({
         reservationId,
+        chargeId: reservationId,
         tenantId: options.tenantId,
         feature: options.feature ?? DEFAULT_FEATURE,
         estimateCredits: options.estimateCredits,
@@ -1199,6 +1321,7 @@ export class TokenLedgerClient {
         feature,
         alreadyCharged: true,
         reservationId,
+        chargeId: reservationId,
         signal: new AbortController().signal,
       });
       return {
@@ -1214,7 +1337,15 @@ export class TokenLedgerClient {
     const expiry = holdExpiry(reservationId, new Date(reservation.expiresAt));
     let outcome: T | NoCharge<T>;
     try {
-      outcome = await callback({ tenantId, itemKey, feature, alreadyCharged: false, reservationId, signal: expiry.signal });
+      outcome = await callback({
+        tenantId,
+        itemKey,
+        feature,
+        alreadyCharged: false,
+        reservationId,
+        chargeId: reservationId,
+        signal: expiry.signal,
+      });
     } catch (error) {
       expiry.clear();
       await this.#releaseQuietly(tenantId, reservationId, options.releaseReason ?? errorReason(error));
@@ -1446,8 +1577,8 @@ export class TokenLedgerClient {
     };
     for (let attempt = 0; ; attempt++) {
       try {
-        const { status, body } = await this.#post("/v1/credits/reserve", payload, { idempotencyKey }, [402]);
-        if (status === 402) throw new InsufficientCreditsError(body);
+        const { status, body, upgrade } = await this.#post("/v1/credits/reserve", payload, { idempotencyKey }, [402]);
+        if (status === 402) throw new InsufficientCreditsError(body, upgrade);
         // A server without item charges would ignore item_key and charge
         // every time; refuse rather than double-charge silently.
         if (body.item_key !== options.itemKey || typeof body.already_charged !== "boolean") {
@@ -1531,6 +1662,7 @@ export class TokenLedgerClient {
       this.#rateLimit = rateLimit;
       const upgrade = parseUpgrade(response.headers);
       this.#upgrade = upgrade;
+      this.#noteUpgrade(upgrade);
       let parsed: unknown = {};
       if (text) {
         try {
@@ -1541,7 +1673,7 @@ export class TokenLedgerClient {
       }
       const json: Json = isRecord(parsed) ? parsed : {};
       if (response.ok || accept.includes(response.status)) {
-        return { status: response.status, body: json };
+        return { status: response.status, body: json, upgrade };
       }
       const retryAfter = Number(response.headers.get("retry-after")) || undefined;
       // Per-second rate limits clear quickly; hourly and monthly limits do not.
@@ -1549,7 +1681,7 @@ export class TokenLedgerClient {
         await this.#sleep(Math.min((retryAfter ?? 1) * 1000, 30_000), signal);
         continue;
       }
-      if (response.status === 402) throw new InsufficientCreditsError(json);
+      if (response.status === 402) throw new InsufficientCreditsError(json, upgrade);
       throw new TokenLedgerApiError(response.status, json, retryAfter, rateLimit, upgrade);
     }
   }
@@ -1583,7 +1715,7 @@ function insufficientCredits(denied: ReserveDenied): InsufficientCreditsError {
     message: `tenant has ${denied.availableCredits} credits, ${denied.requestedCredits} requested`,
     available_credits: denied.availableCredits,
     requested_credits: denied.requestedCredits,
-  });
+  }, denied.upgrade);
 }
 
 function isRecord(value: unknown): value is Json {

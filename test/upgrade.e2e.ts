@@ -7,7 +7,7 @@
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/upgrade.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { TokenLedgerClient } from "../index.ts";
+import { InsufficientCreditsError, TokenLedgerClient } from "../index.ts";
 
 {
   const host = new URL(process.env.TL_BASE_URL ?? "http://127.0.0.1:8080").hostname;
@@ -48,6 +48,29 @@ await check("going over starts the grace period and points a free account to the
 await check("reads during the grace period carry the notice too", async () => {
   assert.equal(await ledger.getBalance(customer), 30);
   assert.equal(ledger.upgrade?.plan, "trial");
+});
+
+await check("onUpgrade hears each notice once per client, not once per response", async () => {
+  const notices: unknown[] = [];
+  const watched = new TokenLedgerClient({
+    baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080",
+    apiKey,
+    onUpgrade: (notice) => {
+      notices.push(notice);
+      throw new Error("a failing alert must not break the call");
+    },
+  });
+  for (let i = 0; i < 3; i++) assert.equal(await watched.getBalance(customer), 30);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(notices.length, 1);
+  assert.equal((notices[0] as { plan: string }).plan, "trial");
+});
+
+await check("an InsufficientCreditsError carries the upgrade notice too", async () => {
+  await assert.rejects(
+    ledger.charge(customer, 1_000),
+    (e: unknown) => e instanceof InsufficientCreditsError && e.upgrade?.plan === "trial",
+  );
 });
 
 console.log(`\n${passed} checks passed`);

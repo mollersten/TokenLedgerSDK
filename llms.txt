@@ -1,12 +1,13 @@
 # TokenLedger SDK (tokenledger-sdk)
 
 > Usage-based credits for an app's customers: give credits, charge for actions,
-> charge for an item only the first time, and meter work whose cost is only
-> known afterwards. A TypeScript SDK on npm (`tokenledger-sdk`), plus a JSON
-> HTTP API for backends in other languages.
+> charge for an item only the first time, meter work whose cost is only known
+> afterwards, and refund charges. A TypeScript SDK on npm (`tokenledger-sdk`),
+> plus a JSON HTTP API for backends in other languages.
 
 This file is for AI coding assistants adding TokenLedger to someone's app.
-Follow the rules, use the six functions, and see the README for anything else.
+Follow the rules, use the seven functions, and see the README for anything
+else. The code samples below follow the rules; copy their shape.
 
 ## Rules
 
@@ -26,7 +27,8 @@ Follow the rules, use the six functions, and see the README for anything else.
      environment, such as dotenv or the framework's built-in support. A plain
      Node app can use `node --env-file=.env` (Node 20.6+), but production
      should set real environment variables, so don't make startup depend on a
-     `.env` file existing.
+     `.env` file existing. Check that the key is set when the server starts
+     (see Install and set up).
 3. **Use the business rules the user gave, and don't guess the rest.** The
    rules are:
    - what each action costs in credits;
@@ -40,18 +42,45 @@ Follow the rules, use the six functions, and see the README for anything else.
 4. **The customer id is the app's own stable user or account id**, such as
    the primary key from its database. Don't use the email address (it can
    change) or a session id. Credits belong to whoever pays: per user, or per
-   organisation in a team product. The full API and the HTTP API call it
-   `tenantId` / `tenant_id`.
-5. **Use the six functions below.** Use the rest of the SDK only when they
+   organisation in a team product.
+   - **Take it from the server's own authentication,** such as the signed-in
+     user on the session, never from the request body, query or headers the
+     client sends. Otherwise one user can spend another user's credits. In a
+     team product, check that the signed-in user belongs to the organisation
+     before charging it.
+   - **Names:** the seven functions call it `customerId`, `importCustomers`
+     calls it `id`, and the full API and the HTTP API call it `tenantId` /
+     `tenant_id`. They are all the same id.
+5. **Use the seven functions below.** Use the rest of the SDK only when they
    can't do what's needed.
 6. **Make event-driven grants and charges safe to repeat.** Pass an
    `idempotencyKey` built from the event's id: `signup:${userId}` for a signup
-   bonus, the payment id for a top-up, the order id for an order. A retry, or
-   a duplicate webhook, then can't grant or charge twice.
+   bonus, the payment id for a top-up, the order id for an order charged with
+   `charge` (not `meter`; see rule 7), `refund:${orderId}` for a refund. A
+   retry, or a duplicate webhook, then can't grant, charge or refund twice.
+   - **The server remembers a key for 7 days.** A webhook can still come
+     later than that (replayed by hand, say). So for webhooks, also record in
+     the app's database which payment ids were credited, in this order:
+     1. verify the provider's webhook signature on the raw request body, as
+        its docs describe, and reject the request if it fails. Take the
+        customer and amount from the verified event, or from the app's own
+        records, never from anything unsigned. Without this, anyone can post
+        to the webhook and mint credits;
+     2. if the payment id is already recorded, answer the webhook with 200
+        and stop;
+     3. call `addCredits` with the payment id as `idempotencyKey`;
+     4. only after it resolves, record the payment id (with a unique
+        constraint on it; a conflict there means a duplicate already recorded
+        it, which counts as success), then answer 200.
+
+     If step 3 fails, answer with an error so the provider retries. If step 4
+     fails, the retry repeats step 3 with the same key, which the server
+     answers without granting again (within its 7 days; after that, step 2
+     is the guard). `paymentWebhook` below shows this.
    - **Keys are per customer.** The same key used for two customers counts as
      two separate calls. So decide which customer a payment belongs to in the
-     app, for example from the payment's metadata, and always credit that
-     customer.
+     app, for example from metadata the app itself set when it created the
+     checkout, and always credit that customer.
    - **A repeat with the same key answers with the first call's result,** so a
      repeated `addCredits` returns the balance from that time, not the current
      one.
@@ -59,49 +88,108 @@ Follow the rules, use the six functions, and see the README for anything else.
      network is down, don't fail the signup. Record in the app's database
      whether the grant went through. Until it has, retry the same
      `addCredits` call with the same key, such as on the user's next request.
-     The key makes retries safe for 24 hours, which is how long the server
-     remembers it. Never retry with a new key. After 24 hours, ask the user
-     before granting again.
+     Never retry with a new key. After 6 days, stop retrying and flag it for a
+     human, since the server forgets the key after 7. `grantSignupBonus`
+     below shows this.
 7. **Don't charge for work that failed.** When an action can fail after it
    starts (a call to an external API, a model call, a file conversion), use
-   `meter(customerId, price, work)`. For a fixed price, don't call `use`: the
-   full price is then charged, and only if `work` succeeds.
+   `meter(customerId, maxCredits, work)`. Without `use`, the full `maxCredits`
+   is charged, and only if `work` succeeds.
    - If `work` throws, nothing is charged and the error comes back out of
      `meter`. Answer it the way the app already answers that failure.
    - Use `charge` only for actions that can't fail afterwards, or after the
      work has succeeded.
+   - **Bound the work to `maxCredits`.** Usage above `maxCredits` is charged
+     only if the balance covers it; otherwise the customer pays `maxCredits`
+     and the app absorbs the rest, silently. So limit the upstream work to
+     what `maxCredits` pays for (for a model call, set its maximum output
+     tokens and refuse oversized input), as `summarize` below does.
+   - **Time limit:** `maxCredits` stays held until `work` finishes or
+     `ttlSeconds` passes (default 60). Set `ttlSeconds` above the slowest run
+     you expect, with a margin. If `work` takes longer, the hold lapses:
+     nothing is charged, `meter` throws `TokenLedgerApiError` with code
+     `reservation_not_pending`, and the result is not delivered, even though
+     the work may have finished and cost the app money. So don't set it too
+     close.
+   - **Killed processes:** if the server is killed mid-`work` (a serverless
+     or edge function hitting its own time limit, a crash, a deploy), nothing
+     is charged, and the held credits come back by themselves after
+     `ttlSeconds`. Until then the customer can't spend them, which is a
+     second reason not to set `ttlSeconds` far higher than needed.
+   - **Orders and retries:** don't pass `meter` an `idempotencyKey`. A
+     `meter` that failed usually charged nothing, so it can just run again.
+     For work that belongs to an order, record the order as `in_progress`
+     before `meter`, set a `workRan` flag as the first thing inside `work`,
+     and decide afterwards:
+     - `meter` resolved: mark the order `done` and store the charge id;
+     - it threw and `workRan` is still false: nothing ran and nothing was
+       charged (no credits, rate limit, bad key, network), so it can be
+       retried;
+     - it threw `InsufficientCreditsError`, `reservation_not_pending`, or the
+       work's own error: nothing was charged, so it can be retried;
+     - anything else after the work ran (`TokenLedgerNetworkError`, another
+       TokenLedger error): the charge may have gone through. Mark it
+       `needs_review` and don't retry it automatically.
+
+     `processOrder` below shows this.
 8. **Handle `InsufficientCreditsError`.** Answer with HTTP 402 and a clear
-   message, such as `{ "error": "not_enough_credits", "balance": n }`, not a
-   500. Don't do the paid work. The frontend should show a "top up" prompt.
+   message, such as
+   `{ "error": "not_enough_credits", "balance": error.availableCredits }`,
+   not a 500. Don't do the paid work. The frontend should show a "top up"
+   prompt.
+   - **Other TokenLedger errors** (`hourly_limit_exceeded`, `rate_limited`,
+     `invalid_api_key`, `TokenLedgerNetworkError`, and the rest) are the
+     app's problem, not the user's. Answer the end user with a generic 503
+     ("temporarily unavailable, try again shortly") and log the details for
+     the owner. Never pass TokenLedger's status, code or message to the
+     frontend: it reveals the app's billing setup.
 9. **Deliver after the call resolves.** With `chargeOnce` and `meter`, do the
    work inside the callback and send the result to the user only after the
    call returns.
-10. **There is no test mode.** Every call goes to the user's real TokenLedger
-    account. Test with one dedicated customer id (such as `test_user_1`),
-    keep test calls few, and never loop or load test. The free plan allows
-    120 actions an hour (see the table below), at most 5 in one second, and 10
-    reads a second. If the user runs a local TokenLedger server, point the
-    client at it with `baseUrl`.
+10. **Use a test key outside production.** Every account comes with a test
+    key (`tl_test_…`) next to its live key (`tl_live_…`). Calls with a test key
+    reach a separate set of test customers and balances: never the real
+    ones, never billed, never counted toward the plan, with no grace period
+    or upgrade notices. Test keys have fixed limits: 1,000 actions an hour,
+    10 actions and 20 reads a second, and 1,000 customers.
+    - **Where to use which:** use a test key in development, tests and CI,
+      and the live key only in production. The code is the same; only
+      `TOKENLEDGER_API_KEY` differs. `ledger.testMode` says which kind the
+      client has. If the user gave only a live key, ask for the test key that
+      came with their account before testing anything.
+    - **Never test with the live key.** Live calls change real balances and
+      count toward the plan. The free plan allows 120 actions an hour (the
+      "Actions per call" table below shows what counts), at most 5 in one
+      second, and 10 reads a second, and going over starts the account's
+      one-time 24-hour grace period (rule 11).
     - **Balances:** `getBalance` doesn't count as an action, so the app can
-      show the balance after each action. `addCredits` and `charge` already
-      return the new balance; use that instead of asking again.
-11. **Tell the account's owner when the plan is too small.** When an
+      show the balance after each action. `addCredits`, `charge` and `refund`
+      already return the new balance; use that instead of asking again.
+11. **Tell the account's owner when the plan needs attention.** When an
     account outgrows its plan, a one-time 24-hour grace period starts and
-    every response points to the next plan: `ledger.upgrade` (and
-    `error.upgrade` on refusals) is
-    `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, paymentDueBy? }`. Pass it
-    on to whoever runs the app: log a warning, send an alert, or show it in
-    the app's admin page. Never show it to the app's end users.
-    - **`cardUrl`:** a page where the owner saves a card.
-      - With `plan` `trial` (on the free plan): saving a card starts a 7-day
-        free trial of Scale, and nothing is charged until it ends.
-      - With `plan` `starter` (on the free plan, after a trial): saving a
-        card moves the account to a paid plan and bills it at once.
-    - **`trialEndsAt`:** the trial is running, with a card on file (every
-      trial has one). When it ends, the account moves to `plan`, the smallest
-      plan its traffic fits, and billing starts.
-    - **`paymentDueBy`:** a payment failed. The owner must give a working card
-      at `cardUrl` before then, or the account moves to the free plan.
+    responses carry an upgrade notice:
+    `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, paymentDueBy? }`. Pass
+    `onUpgrade` when creating the client (see Install and set up): the client
+    calls it once for each distinct notice, whether the call that brought it
+    succeeded or failed. What `onUpgrade` throws is ignored, so it can't
+    break a request.
+    - **Who sees it:** whoever runs the app, never its end users. Log a
+      warning, send an alert, or show it on the app's admin page, through a
+      private channel: `cardUrl` lets whoever has it give the account a card.
+    - **One alert per server:** each client remembers only its own last
+      notice, so an app with several servers or serverless instances may
+      alert once per instance. That's fine for a log line or a small team.
+      If it's too many, store the last notice in the app's database and
+      alert only when an atomic upsert changes it (for example
+      `INSERT ... ON CONFLICT (key) DO UPDATE SET value = $1 WHERE
+      settings.value IS DISTINCT FROM $1 RETURNING key`). Don't add a
+      database or a table just for this.
+    - **What to tell the owner:** if `cardUrl` is set, the owner should open
+      it and save a card; include the link. `paymentDueBy` means a payment
+      failed and a working card is needed by then, or the account moves to
+      the free plan. `trialEndsAt` means a trial is running and billing
+      starts then. The README's "Rate limits" section has the details, if
+      the owner asks.
 12. **Only import when asked.** Use `importCustomers` only when the user is
     moving customers from another billing system.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
@@ -113,125 +201,375 @@ Follow the rules, use the six functions, and see the README for anything else.
 npm install tokenledger-sdk
 ```
 
-Use version 0.2 or later, which has the six functions below. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:tokenledger-sdk`) and Bun.
+Use version 0.3 or later, which has the seven functions below. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:tokenledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
 import { TokenLedgerClient } from "tokenledger-sdk";
 
-export const ledger = new TokenLedgerClient({ apiKey: process.env.TOKENLEDGER_API_KEY! });
+const apiKey = process.env.TOKENLEDGER_API_KEY;
+if (!apiKey) {
+  // Fail at startup, not on the first charge.
+  throw new Error("TOKENLEDGER_API_KEY is not set");
+}
+export const ledger = new TokenLedgerClient({
+  apiKey,
+  // Tell whoever runs the app when the TokenLedger plan needs attention
+  // (rule 11): with whatever the app already uses to reach its operators.
+  onUpgrade: (notice) =>
+    alertOwner(
+      `TokenLedger notice (plan: ${notice.plan}).` +
+        (notice.cardUrl ? ` Save a card at ${notice.cardUrl}.` : "") +
+        (notice.graceEndsAt ? ` Grace period ends ${notice.graceEndsAt.toISOString()}.` : "") +
+        (notice.paymentDueBy ? ` A payment failed; fix it by ${notice.paymentDueBy.toISOString()}.` : "") +
+        (notice.trialEndsAt ? ` The trial ends ${notice.trialEndsAt.toISOString()}.` : ""),
+    ),
+});
 ```
 
-The client talks to the hosted API at `https://tokenledger-api.fly.dev` by
-default. It retries network errors and busy responses by itself, and never
-charges twice.
+`alertOwner` is whatever the app already uses to reach its operators (email,
+Slack, or `console.warn` if it has nothing else); never send upgrade notices
+to end users.
 
-## The six functions
+The client talks to the hosted API at `https://tokenledger-api.fly.dev` by
+default. It retries network errors and busy responses by itself. Every
+write carries an idempotency key: yours if you pass `idempotencyKey`,
+otherwise one the client makes for that call. Its own retries reuse that
+key, so they're never charged twice. A second call from the app's code is a
+new call with a new key, unless you pass the same `idempotencyKey`.
+
+## The seven functions
 
 All of them are methods on `ledger`, and the last argument is always
-optional. `charge`, `meter` and `chargeOnce` take `{ feature }`, a label for
-what the charge was for that shows in the customer's ledger. For `chargeOnce`,
-the feature is also part of the item.
+optional. Credits are whole numbers, and every amount passed in must be a
+positive whole number (`use` and imported `credits` also take 0). A balance
+never goes below 0.
+
+`charge`, `meter` and `chargeOnce` take `{ feature }`, a label for what the
+charge was for that shows in the customer's ledger. For `chargeOnce` the
+feature is also part of the item: the same `itemKey` under another feature is
+a different item. So pick each `chargeOnce` feature once (or leave it out) and
+never rename it, or customers pay again for items they already own.
+
+Every charge has a **charge id**, for `refund`: `charge` returns it, and
+`meter` and `chargeOnce` pass it to their callback (`hold.chargeId`,
+`item.chargeId`). If the app might refund a charge, store its id with the
+order.
 
 - `addCredits(customerId, credits, { expiresAt?, idempotencyKey?, reason? })`
   gives a customer credits. **Returns** the new balance (a number).
+  - `expiresAt` is a `Date` or an ISO 8601 string, for credits that lapse
+    (such as a monthly allowance). Leave it out for credits that never
+    expire, such as purchased top-ups.
+  - Expiring credits are spent before permanent ones, soonest expiry first.
+    Whatever is left at `expiresAt` is removed.
 - `charge(customerId, credits, { feature?, idempotencyKey? })` takes credits
-  for something with a fixed price. **Returns** the new balance. **Throws**
-  `InsufficientCreditsError` when the balance is too low; nothing is charged.
+  for something with a fixed price. **Returns** `{ balance, chargeId }`.
+  **Throws** `InsufficientCreditsError` when the balance is too low; nothing
+  is charged.
 - `getBalance(customerId)` **returns** the spendable credits: 0 for a customer
   who has never been given any.
-- `meter(customerId, maxCredits, async (use) => { ...; use(cost); return result }, { feature?, ttlSeconds? })`
+- `meter(customerId, maxCredits, async (use, hold) => { ...; use(cost); return result }, { feature?, ttlSeconds? })`
   runs work whose cost is known only afterwards:
   - `maxCredits` is held while the work runs;
-  - it charges what was passed to `use` (several calls add up), or
-    `maxCredits` if `use` is never called;
-  - if the work throws, nothing is charged.
+  - it charges the total passed to `use` (several calls add up; `use(0)`
+    makes it free), or `maxCredits` if `use` is never called;
+  - if the total is above `maxCredits`, the extra is taken from the balance
+    when it can cover it; if it can't, only `maxCredits` is charged;
+  - if the work throws, nothing is charged;
+  - `hold.chargeId` is the charge id, once `meter` resolves.
 
   **Returns** what the work returns. **Throws** `InsufficientCreditsError`
-  before running the work if the customer can't cover `maxCredits`. Set
-  `{ ttlSeconds }` above the slowest run (the default is 60). Work that runs
-  longer is not charged, and `meter` throws instead of returning its result.
+  before running the work if the customer can't cover `maxCredits`. See rule
+  7 for `ttlSeconds` and retries.
 - `chargeOnce(customerId, itemKey, credits, produce, { feature?, ttlSeconds? })`
   charges for an item only the first time a customer gets it; after that it's
   free.
-  - `produce` makes the item and receives `{ alreadyCharged }`.
+  - `produce` makes the item and receives `{ alreadyCharged, chargeId }`.
+  - An item the customer already owns is free, even with a balance of 0:
+    `produce` runs again with `alreadyCharged: true`. That run is free for
+    the customer but not for the app, so if making the item costs money
+    (an external lookup), keep its result and return it instead.
+  - Owned items stay owned unless the account's `itemRetentionDays`
+    setting is set (with `ledger.updateSettings({ itemRetentionDays })`, an
+    account-wide setting, not a `chargeOnce` option); after that many days
+    the item is charged again. Leave it alone unless the user asks.
   - Return `noCharge(value)` from `produce` to deliver without charging, for
     example when a lookup found nothing.
+  - If `produce` throws, or runs past `ttlSeconds`, nothing is charged, the
+    item stays unpaid, and the call throws. The next request charges again.
   - Keep `itemKey` as narrow as what's delivered, for example
     `email:${personId}`.
+  - TokenLedger can't list what a customer owns. If the app shows "unlocked"
+    items, record `(customerId, itemKey)` in its own database after
+    `chargeOnce` resolves with a charged or owned item, and render from that
+    (see the actions note below).
 
   **Returns** what `produce` returns. **Throws** `InsufficientCreditsError`
-  before calling `produce`.
-- `importCustomers([{ id, credits?, owns?: [itemKey, ...] }])` moves customers
-  from another system. It's safe to run again. **Returns**
-  `{ imported, alreadyImported, skipped, failed: [{ id, error, message }] }`.
+  before calling `produce` when the item isn't owned yet and the customer
+  can't pay for it.
+- `refund(customerId, chargeId, { credits?, revokeItem?, reason?, idempotencyKey? })`
+  gives back all or part of a charge. **Returns** the new balance.
+  - Without `credits`, it refunds everything not refunded yet. It never gives
+    back more than the charge took, in total over all its refunds.
+  - The credits come back as permanent credits, even if the charge spent
+    expiring ones.
+  - `revokeItem: true` also takes back the item a `chargeOnce` charge paid
+    for, so asking for it again charges again. Without it, the customer
+    keeps the item. It also works on its own after a full refund.
+  - Pass `idempotencyKey` (such as `refund:${orderId}`) so a retried refund
+    can't refund twice. The server remembers it for 7 days, so also record
+    in the app's database that the order was refunded, and check that
+    first, as `refundOrder` below does.
+  - Only the account's own decisions should trigger a refund (an admin
+    action, a cancelled order, a payment provider's refund webhook verified
+    as in rule 6), never a request an end user can send freely.
+
+  **Throws** `TokenLedgerApiError`: `refund_exceeds_charge` when nothing (or
+  less than asked) is left to refund, `charge_not_refundable` when the
+  charge never completed, `reservation_not_found` for another customer's
+  charge id.
+- `importCustomers([{ id, credits?, owns? }])` moves customers from another
+  system. Pass any number of customers: the client sends them 100 at a
+  time, one request after another, and an account can run at most 2
+  imports at once (`import_in_progress`). It's safe to run again with the
+  same data, but each customer's `credits` import only once: a rerun with
+  different data for a customer puts it in `failed`
+  (`idempotency_key_mismatch`) instead of changing its balance. Use
+  `addCredits` for later changes. `id` is the customer id. `owns` lists items
+  they already bought: an `itemKey` string for items charged without a
+  `feature`, or `{ itemKey, feature }` when `chargeOnce` passes a feature.
+  **Returns** `{ imported, alreadyImported, skipped, failed: [{ id, error, message }] }`.
 
 **Actions per call**, which is what the hourly limit counts:
 
 | Call | Actions |
 | --- | --- |
-| `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits |
-| `getBalance` | 0 |
-| `importCustomers` | 0 |
+| `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
+| `getBalance`, `refund`, `importCustomers` | 0 |
 
 Finishing a charge never counts again, and it's never refused by the hourly
 limit, so a charge that has started always completes.
 
+Because an owned item still costs an action, don't call `chargeOnce` to
+render pages or lists. Call it when the user asks for the item, and show
+what they already have from the app's own records.
+
 ## Common patterns
 
 The samples are TypeScript. In plain JavaScript, drop the type annotations.
+`db` stands for the app's own database access: use its real models.
+`ledgerErrorResponse` and `isLedgerError` are written once and shared by
+every route.
 
 ```ts
-import { InsufficientCreditsError, noCharge } from "tokenledger-sdk";
+import { InsufficientCreditsError, TokenLedgerApiError, TokenLedgerNetworkError, noCharge } from "tokenledger-sdk";
 
-// Signup bonus, safe if the signup handler runs twice.
-export async function onSignup(userId: string) {
-  await ledger.addCredits(userId, 100, { idempotencyKey: `signup:${userId}` });
+// What to send the end user when a TokenLedger call fails (rule 8).
+// InsufficientCreditsError is a TokenLedgerApiError, so it's tested first.
+function ledgerErrorResponse(error: TokenLedgerApiError | TokenLedgerNetworkError): Response {
+  if (error instanceof InsufficientCreditsError) {
+    return Response.json({ error: "not_enough_credits", balance: error.availableCredits }, { status: 402 });
+  }
+  console.error("TokenLedger call failed", error); // for the owner, not the user
+  return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
 }
 
-// A paid action that can fail: charged only if it succeeds.
+function isLedgerError(error: unknown): error is TokenLedgerApiError | TokenLedgerNetworkError {
+  return error instanceof TokenLedgerApiError || error instanceof TokenLedgerNetworkError;
+}
+
+// Signup bonus: never blocks the signup, safe to run twice, retried for up
+// to 6 days, inside the server's 7-day memory of the key (rule 6).
+// The user's bonus status is "pending", "granted" or "needs_review".
+export async function grantSignupBonus(userId: string): Promise<void> {
+  const user = await db.getUser(userId);
+  if (user.signupBonus !== "pending") return;
+  if (Date.now() - user.createdAt.getTime() > 6 * 24 * 60 * 60 * 1000) {
+    // The key may be forgotten soon, so a retry could grant twice. Leave it
+    // to a human, once.
+    await db.setSignupBonus(userId, "needs_review");
+    console.error("signup bonus unconfirmed after 6 days; check it by hand", { userId });
+    return;
+  }
+  try {
+    await ledger.addCredits(userId, 100, { idempotencyKey: `signup:${userId}` });
+    await db.setSignupBonus(userId, "granted");
+  } catch (error) {
+    // Don't fail the signup; this runs again on the user's next request.
+    console.warn("signup bonus not granted yet", { userId, error });
+  }
+}
+
+// A payment webhook that grants credits (rule 6). `verifyPaymentEvent`
+// checks the provider's signature on the raw body with the provider's own
+// library and returns the verified event, or null.
+export async function paymentWebhook(rawBody: string, signature: string): Promise<Response> {
+  const event = await verifyPaymentEvent(rawBody, signature);
+  if (!event) return new Response("bad signature", { status: 400 });
+  // Providers send many event types: act only on completed payments.
+  if (event.type !== "payment_succeeded") return new Response("ignored");
+  // The customer and amount come from the verified event, which carries
+  // metadata the app itself set when it created the checkout.
+  const { paymentId, userId, credits } = event;
+  if (await db.paymentCredited(paymentId)) return new Response("ok");
+  try {
+    await ledger.addCredits(userId, credits, { idempotencyKey: paymentId, reason: `payment ${paymentId}` });
+  } catch (error) {
+    console.error("payment not credited yet; the provider will retry", { paymentId, error });
+    return new Response("retry later", { status: 503 });
+  }
+  // INSERT ... ON CONFLICT (payment_id) DO NOTHING: a duplicate that got
+  // here first already recorded it, which is fine.
+  await db.recordPaymentCredited(paymentId);
+  return new Response("ok");
+}
+
+// A paid action that can fail: charged only if it succeeds, at a fixed
+// price of 5 credits. `userId` comes from the signed-in session (rule 4).
 export async function createReport(userId: string, input: ReportInput): Promise<Response> {
   try {
     const report = await ledger.meter(userId, 5, () => generateReport(input));
     return Response.json(report);
   } catch (error) {
-    if (error instanceof InsufficientCreditsError) {
-      return Response.json({ error: "not_enough_credits", balance: error.availableCredits }, { status: 402 });
-    }
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
+    throw error; // the report itself failed: answer it as the app already does
+  }
+}
+
+// An order whose work is metered, with its charge id kept for refunds, and
+// a safe answer to "can this be retried?" (rule 7).
+export async function processOrder(userId: string, orderId: string): Promise<Response> {
+  await db.setOrderStatus(orderId, "in_progress");
+  let workRan = false;
+  let chargeId = "";
+  try {
+    const output = await ledger.meter(userId, 20, async (use, hold) => {
+      workRan = true;
+      chargeId = hold.chargeId;
+      const { result, creditsUsed } = await fulfilOrder(orderId);
+      use(Math.min(20, creditsUsed));
+      return result;
+    });
+    await db.completeOrder(orderId, { chargeId });
+    return Response.json(output);
+  } catch (error) {
+    const nothingCharged =
+      !workRan ||
+      error instanceof InsufficientCreditsError ||
+      (error instanceof TokenLedgerApiError && error.code === "reservation_not_pending") ||
+      !isLedgerError(error); // the order's own work failed
+    await db.setOrderStatus(orderId, nothingCharged ? "retryable" : "needs_review");
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
     throw error;
   }
 }
 
-// Pay once per item: the first lookup costs 1 credit, repeats are free,
-// and a lookup that finds nothing costs nothing.
-export async function findEmail(userId: string, personId: string): Promise<string | null> {
-  return ledger.chargeOnce<string | null>(userId, `email:${personId}`, 1, async () => {
-    return (await lookUpEmail(personId)) ?? noCharge(null);
-  });
+// Refund a cancelled order, by the charge id stored with it. Safe to repeat,
+// even after the server has forgotten the key (rule 6).
+export async function refundOrder(orderId: string): Promise<void> {
+  const order = await db.getOrder(orderId); // the app's own record, not user input
+  if (order.refunded) return;
+  await ledger.refund(order.userId, order.chargeId, { reason: `order ${orderId} cancelled`, idempotencyKey: `refund:${orderId}` });
+  await db.markOrderRefunded(orderId);
+}
+
+// Variable cost: 1 credit per 1,000 tokens, rounded up, held up to 50.
+// Oversized input is refused before anything is held, and the output is
+// capped, to keep the model's cost near what 50 credits pays for (rule 7).
+// The customer never pays more than 50.
+const MAX_INPUT_CHARS = 100_000;
+export async function summarize(userId: string, text: string): Promise<Response> {
+  if (text.length > MAX_INPUT_CHARS) {
+    return Response.json({ error: "input_too_long", maxChars: MAX_INPUT_CHARS }, { status: 413 });
+  }
+  try {
+    const summary = await ledger.meter(userId, 50, async (use) => {
+      const { summary, totalTokens } = await callModel(text, { maxOutputTokens: 2_000 });
+      use(Math.min(50, Math.ceil(totalTokens / 1000)));
+      return summary;
+    }, { feature: "summarize", ttlSeconds: 120 });
+    return Response.json({ summary });
+  } catch (error) {
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
+    throw error;
+  }
+}
+
+// Pay once per item: the first time a user gets an email costs 1 credit,
+// repeats are free, and a lookup that finds nothing costs nothing. The
+// lookup result is cached per person and shared by all users, so the app
+// pays for each upstream lookup once; each user still pays for the item.
+// (If the lookup returns personal data, a cache shared across customers may
+// need the owner's OK.) Call this when the user asks for the email, not on
+// page renders; list what a user unlocked from `unlockedEmails`.
+export async function findEmail(userId: string, personId: string): Promise<Response> {
+  try {
+    const email = await ledger.chargeOnce<string | null>(userId, `email:${personId}`, 1, async () => {
+      const cached = await db.getCachedEmail(personId);
+      if (cached != null) return cached;
+      const found = await lookUpEmail(personId);
+      if (found === null) return noCharge(null);
+      // A failed cache write must not undo the paid lookup.
+      await db.cacheEmail(personId, found).catch((error) => console.warn("email cache write failed", error));
+      return found;
+    });
+    if (email !== null) await db.recordUnlockedEmail(userId, personId); // for listing
+    return Response.json({ email });
+  } catch (error) {
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
+    throw error;
+  }
 }
 
 // Show the balance in the app.
-export async function balanceOf(userId: string): Promise<number> {
-  return ledger.getBalance(userId);
+export async function balanceOf(userId: string): Promise<Response> {
+  try {
+    return Response.json({ balance: await ledger.getBalance(userId) });
+  } catch (error) {
+    if (isLedgerError(error)) return ledgerErrorResponse(error);
+    throw error;
+  }
 }
 ```
-
-`findEmail` throws `InsufficientCreditsError` too: answer it with a 402, as
-in `createReport`.
 
 ## Errors
 
 - `InsufficientCreditsError`: not enough credits (HTTP 402). Has
-  `availableCredits`.
+  `availableCredits`. It is a subclass of `TokenLedgerApiError`, so in a
+  `catch`, test for `InsufficientCreditsError` first; otherwise a 402 is
+  handled as a generic error.
 - `TokenLedgerApiError`: any other error answer. Has `status`, `code` and,
-  when the plan is too small, `upgrade`. Codes include:
+  when the plan needs attention, `upgrade` (`onUpgrade` gets it too). Codes
+  include:
   - `invalid_api_key` (401): the key is wrong;
-  - `hourly_limit_exceeded` (429): the free plan's 120 actions an hour are used
-    up, though reads still work;
+  - `hourly_limit_exceeded` (429): the hourly limit is used up (120 actions
+    on the free plan, 1,000 with a test key), though reads still work;
   - `rate_limited` (429): more than the plan allows per second. The client
-    already retried it.
+    already retried it;
+  - `reservation_not_pending` (409): `meter` or `chargeOnce` work ran past
+    `ttlSeconds`, so nothing was charged. Don't deliver the result;
+  - `item_charge_in_progress` (409): another request is charging the same
+    item for the same customer, and the client already waited 10 seconds
+    for it. If that request's process died, the item stays blocked until
+    its `ttlSeconds` passes. Answer with a "try again shortly" error rather
+    than retrying in a loop;
+  - `refund_exceeds_charge` (422): `refund` asked for more than is left to
+    refund on that charge;
+  - `charge_not_refundable` (409): `refund` named a charge that never
+    completed;
+  - `reservation_not_found` (404): the charge id isn't one of this
+    customer's charges;
+  - `import_in_progress` (409): two imports are already running for the
+    account. Wait for them to finish, then run the next;
+  - `idempotency_key_mismatch` (422): the `idempotencyKey` was already used
+    for this customer with different arguments. It's a bug in how keys are
+    built: each key must belong to exactly one event and amount.
 - `TokenLedgerNetworkError`: the API couldn't be reached, after the automatic
   retries.
+
+Answer end users with a 402 for `InsufficientCreditsError` and a generic 503
+for everything else (rule 8).
 
 ## Docs
 

@@ -12,6 +12,9 @@ process crashes.
   a mobile app.
 - Safe to retry. Every charge carries an idempotency key, so a retried request
   can never charge a customer twice.
+- Refunds: give back all or part of any charge, never more than it took.
+- Test mode: a test key (`tl_test_…`) reaches separate test customers, never
+  billed, so development and CI never touch real balances.
 - Not using JavaScript? Call the [HTTP API](#http-api-any-language) directly
   from Python, Go, Ruby, PHP, Java, .NET or any other backend.
 - Using Claude Code or another AI coding assistant? Point it at
@@ -21,13 +24,15 @@ process crashes.
 
 - [Install](#install)
 - [Quick start](#quick-start)
-- [The six functions](#the-six-functions)
+- [The seven functions](#the-seven-functions)
   - [`addCredits`](#addcredits): give a customer credits
   - [`charge`](#charge): take credits
   - [`getBalance`](#getbalance): see what a customer has
   - [`meter`](#meter): charge what some work used
   - [`chargeOnce`](#chargeonce): charge for an item only the first time
   - [`importCustomers`](#importcustomers): move customers from another system
+  - [`refund`](#refund): give back a charge
+- [Test mode](#test-mode)
 - [Using an AI coding assistant](#using-an-ai-coding-assistant)
 - [More control](#more-control)
 - [Concepts](#concepts)
@@ -43,6 +48,7 @@ process crashes.
 - [Client options](#client-options)
 - [Upgrading from `VaultClient`](#upgrading-from-vaultclient)
 - [HTTP API (any language)](#http-api-any-language)
+- [Performance](#performance)
 - [Development](#development)
 
 ## Install
@@ -62,7 +68,7 @@ import { TokenLedgerClient } from "tokenledger-sdk";
 const ledger = new TokenLedgerClient({ apiKey: process.env.TOKENLEDGER_API_KEY! });
 
 await ledger.addCredits("cus_123", 1000); // → 1000
-await ledger.charge("cus_123", 5);        // → 995
+await ledger.charge("cus_123", 5);        // → { balance: 995, chargeId: "…" }
 await ledger.getBalance("cus_123");       // → 995
 ```
 
@@ -72,7 +78,7 @@ user id. The customer's wallet is created the first time you give them credits.
 The client talks to the hosted API at `https://tokenledger-api.fly.dev` unless
 you pass a `baseUrl` (see [Client options](#client-options)).
 
-## The six functions
+## The seven functions
 
 Most apps need only these. Call the function, pass the arguments, and get back
 the value shown.
@@ -80,11 +86,12 @@ the value shown.
 | Call | Returns |
 | --- | --- |
 | `addCredits(customerId, credits)` | The new balance |
-| `charge(customerId, credits)` | The new balance |
+| `charge(customerId, credits)` | `{ balance, chargeId }` |
 | `getBalance(customerId)` | The balance |
 | `meter(customerId, maxCredits, work)` | What `work` returns |
 | `chargeOnce(customerId, itemKey, credits, produce)` | What `produce` returns |
 | `importCustomers(customers)` | `{ imported, alreadyImported, skipped, failed }` |
+| `refund(customerId, chargeId)` | The new balance |
 
 Each function also takes an optional last argument with extra settings,
 described under each one. When a customer doesn't have enough credits,
@@ -141,7 +148,7 @@ await ledger.addCredits("cus_123", 500, {
 Take credits from a customer, for something with a fixed price.
 
 ```ts
-const balance = await ledger.charge("cus_123", 5); // → 995
+const { balance, chargeId } = await ledger.charge("cus_123", 5); // balance → 995
 ```
 
 | Argument | |
@@ -149,7 +156,9 @@ const balance = await ledger.charge("cus_123", 5); // → 995
 | `customerId` | Your id for the customer |
 | `credits` | How many to take: a whole number, at least 1 |
 
-**Returns** the customer's new balance.
+**Returns** `{ balance, chargeId }`: the customer's new balance, and the id
+to pass to [`refund`](#refund) if you ever give the charge back. Store the id
+with the order if you might.
 
 **Throws** `InsufficientCreditsError` when the balance is too low. Nothing is
 charged.
@@ -189,7 +198,7 @@ const report = await ledger.meter("cus_123", 50, async (use) => {
 | --- | --- |
 | `customerId` | Your id for the customer |
 | `maxCredits` | The most the work may cost. This much is set aside while it runs. |
-| `work` | Your function. It gets `use(credits)`, which you call to report usage; several calls add up. |
+| `work` | Your function. It gets `use(credits)`, which you call to report usage (several calls add up), and the `hold`, whose `chargeId` is the id for [`refund`](#refund). |
 
 **Returns** whatever `work` returns.
 
@@ -223,7 +232,7 @@ const email = await ledger.chargeOnce("cus_123", `email:${personId}`, 1, () => l
 | `customerId` | Your id for the customer |
 | `itemKey` | Names exactly one thing they buy, such as `email:${personId}` |
 | `credits` | What it costs |
-| `produce` | Your function that makes the item |
+| `produce` | Your function that makes the item. It gets `{ alreadyCharged, chargeId }`; `chargeId` is the id for [`refund`](#refund). |
 
 **Returns** whatever `produce` returns. The customer is charged only once
 `produce` succeeds. If it throws, nothing is charged and the error is
@@ -287,11 +296,66 @@ const { imported, failed } = await ledger.importCustomers([
   a crash, or as new customers move over.
 - **Balances are imported once:** later runs don't change a balance. To add
   credits after that, use `addCredits`.
-- **Failures:** a customer whose balance changed within 24 hours of the last
+- **Failures:** a customer whose balance changed within 7 days of the last
   run fails with `idempotency_key_mismatch`.
 
 Switch a customer to TokenLedger only after they're imported, and stop
 spending in the old system first.
+
+### `refund`
+
+Give back all or part of an earlier charge, such as for a cancelled order or
+a mistaken charge.
+
+```ts
+const { chargeId } = await ledger.charge("cus_123", 30);
+await ledger.refund("cus_123", chargeId);                     // all of it
+await ledger.refund("cus_123", chargeId, { credits: 10 });    // or part
+```
+
+| Argument | |
+| --- | --- |
+| `customerId` | Your id for the customer |
+| `chargeId` | From `charge`, from `meter`'s `hold.chargeId`, or from `chargeOnce`'s `item.chargeId` |
+
+**Returns** the customer's new balance.
+
+**How it behaves:**
+- **Never more than the charge took:** over all its refunds together. Without
+  `credits`, it refunds whatever is left.
+- **Permanent credits:** refunded credits never expire, even if the charge
+  spent expiring ones.
+- **Items:** a refunded `chargeOnce` charge leaves the customer owning the
+  item, unless you pass `revokeItem: true`. Then asking for it again charges
+  again. `revokeItem` also works on its own after a full refund.
+- **Safe to repeat** with the same `idempotencyKey`, such as
+  `refund:${orderId}`, for 7 days. Record refunds in your own database too if
+  a retry could come later.
+- **Not counted** toward the hourly limit.
+
+**Throws** `TokenLedgerApiError` with `refund_exceeds_charge` (422) when less
+is left to refund than you asked for, `charge_not_refundable` (409) for a
+charge that never completed, `not_an_item_charge` (422) for `revokeItem` on a
+plain charge, and `reservation_not_found` (404) for another customer's
+charge id.
+
+**Optional settings:** `credits`, `revokeItem`, `reason`, `metadata`,
+`idempotencyKey`.
+
+## Test mode
+
+Every account comes with two kinds of API key:
+
+| Key | Reaches | Billed | Limits |
+| --- | --- | --- | --- |
+| `tl_live_…` | Your real customers | Yes, by your plan | Your plan's |
+| `tl_test_…` | A separate set of test customers | Never | 1,000 actions an hour, 10 actions and 20 reads a second, 1,000 customers |
+
+The code is the same: only the key differs. Use a test key in development,
+tests and CI, and the live key only in production. Test customers never see
+real balances and real customers never see test ones, even with the same
+customer ids. A test key never starts a grace period or gets upgrade notices.
+`ledger.testMode` is `true` with a test key.
 
 ## Using an AI coding assistant
 
@@ -310,7 +374,8 @@ tells them to:
 - keep the API key on the server, reading it from the environment variable
   `TOKENLEDGER_API_KEY`;
 - ask you for prices instead of guessing;
-- use the six functions;
+- use the seven functions;
+- use a test key outside production;
 - make signup bonuses and payments safe to repeat;
 - answer "not enough credits" with a clear 402 instead of an error page.
 
@@ -318,13 +383,14 @@ tells them to:
 `node_modules/tokenledger-sdk/llms.txt`.
 
 Before you start, add your API key to your server's environment as
-`TOKENLEDGER_API_KEY`, for example in a `.env` file that git ignores. There's
-no test mode yet: everything the assistant tries runs against your real
-account. The guide tells it to test with one test customer and keep calls few.
+`TOKENLEDGER_API_KEY`, for example in a `.env` file that git ignores. Give it
+a [test key](#test-mode) (`tl_test_…`) while you build, so nothing the
+assistant tries touches your real customers, and use the live key only in
+production.
 
 ## More control
 
-The six functions cover most apps. The sections below show the full API
+The seven functions cover most apps. The sections below show the full API
 behind them:
 
 - [expiring credits per grant](#give-credits);
@@ -585,8 +651,8 @@ again.
 
 | Class | Thrown when | Useful fields |
 | --- | --- | --- |
-| `InsufficientCreditsError` | The tenant can't cover the credits (HTTP 402). Extends `TokenLedgerApiError`. | `availableCredits` |
-| `TokenLedgerApiError` | The API answered with an error status. | `status`, `code`, `body`, `retryAfterSeconds`, `rateLimit` |
+| `InsufficientCreditsError` | The tenant can't cover the credits (HTTP 402). Extends `TokenLedgerApiError`, so test for it first. | `availableCredits`, `upgrade` |
+| `TokenLedgerApiError` | The API answered with an error status. | `status`, `code`, `body`, `retryAfterSeconds`, `rateLimit`, `upgrade` |
 | `TokenLedgerNetworkError` | No HTTP response arrived, after all retries. | `cause` |
 
 `reserve` is the exception: it resolves with `{ allowed: false }` instead of
@@ -616,14 +682,14 @@ Common codes on `TokenLedgerApiError`:
 | 401 | `missing_api_key`, `invalid_api_key` |
 | 403 | `account_suspended`, `tenant_limit_reached` |
 | 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found` |
-| 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending` |
-| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow` |
+| 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending`, `charge_not_refundable` |
+| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `not_an_item_charge`, `item_not_owned` |
 | 429 | `rate_limited` (retried automatically), `hourly_limit_exceeded`, `monthly_quota_exceeded`, `import_limit_reached` |
 | 503 | `wallet_busy`, `service_busy` (retried automatically) |
 
 ## Retries, timeouts and idempotency
 
-- **Safe retries:** every grant, reserve, commit, release and import sends an
+- **Safe retries:** every grant, reserve, commit, release, refund and import sends an
   `Idempotency-Key`. The client
   retries on network errors, 5xx responses and per-second rate limits
   (`rate_limited`), with the same key and exponential backoff. The server
@@ -638,7 +704,8 @@ Common codes on `TokenLedgerApiError`:
 
   A key replays the first answer it got, including refusals: a `reserve` that
   was refused with that key is still refused after a top-up. Use a new key for
-  a new attempt. Keys are remembered for 24 hours.
+  a new attempt. Keys are remembered for 7 days, longer than payment
+  providers retry a webhook (Stripe: up to 3 days).
 - **Timeouts:** `timeoutMs` (default 10 seconds) limits each attempt,
   including reading the response. Import requests get up to 5 minutes.
 - **Cancelling:** pass `{ signal }` to cancel a call with an
@@ -711,23 +778,37 @@ period starts instead of a refusal.
   arrives in that time, the account moves to the free plan. It is never
   locked out.
 
-`ledger.upgrade` tells you all of this. Pass it on to whoever runs the account
-(log it, alert, show it in your admin page), not to your end users:
+The client tells you all of this. Pass `onUpgrade` when you create it, and
+pass each notice on to whoever runs the account (log it, alert, show it in
+your admin page), not to your end users. The client calls it once for each
+distinct notice, whether the call that brought it succeeded or failed, and
+ignores what it throws. Each client remembers only its own last notice, so with
+several servers each may report the same notice once.
 
 ```ts
-const notice = ledger.upgrade;
-if (notice?.paymentDueBy) {
-  console.warn(`TokenLedger: a payment failed. Give a working card at ${notice.cardUrl} before ${notice.paymentDueBy.toISOString()}`);
-} else if (notice?.trialEndsAt) {
-  console.info(`TokenLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
-} else if (notice?.cardUrl) {
-  const what = notice.plan === "trial" ? "start the 7-day free trial" : "move to a paid plan, billed from today";
-  console.warn(`TokenLedger: give a card at ${notice.cardUrl} to ${what}`);
-} else if (notice) {
-  const { plan, graceEndsAt } = notice;
-  console.warn(`TokenLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
+import { TokenLedgerClient, type UpgradeNotice } from "tokenledger-sdk";
+
+const ledger = new TokenLedgerClient({
+  apiKey: process.env.TOKENLEDGER_API_KEY!,
+  onUpgrade: (notice) => describe(notice),
+});
+
+function describe(notice: UpgradeNotice) {
+  if (notice.paymentDueBy) {
+    console.warn(`TokenLedger: a payment failed. Give a working card at ${notice.cardUrl} before ${notice.paymentDueBy.toISOString()}`);
+  } else if (notice.trialEndsAt) {
+    console.info(`TokenLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
+  } else if (notice.cardUrl) {
+    const what = notice.plan === "trial" ? "start the 7-day free trial" : "move to a paid plan, billed from today";
+    console.warn(`TokenLedger: give a card at ${notice.cardUrl} to ${what}`);
+  } else {
+    const { plan, graceEndsAt } = notice;
+    console.warn(`TokenLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
+  }
 }
 ```
+
+`ledger.upgrade` also holds the notice from the client's latest response.
 
 | Field | When |
 | --- | --- |
@@ -737,7 +818,8 @@ if (notice?.paymentDueBy) {
 | `trialEndsAt` | During the trial |
 | `paymentDueBy` | While a payment is due |
 
-Errors from plan limits carry the same notice as `error.upgrade`.
+Errors carry the same notice as `error.upgrade`, `InsufficientCreditsError`
+included.
 `ledger.rateLimit` shows where a free account stands against its hourly
 limit, as of the last response:
 
@@ -757,18 +839,29 @@ const ledger = new TokenLedgerClient({
   timeoutMs: 10_000,
   maxRetries: 2,
   retryDelayMs: 200,
+  onUpgrade: (notice) => console.warn("TokenLedger plan notice", notice),
 });
 ```
 
 | Option | Default | |
 | --- | --- | --- |
-| `apiKey` | (required) | Your secret API key (`tl_live_…`). |
+| `apiKey` | (required) | Your secret API key: `tl_live_…` for real customers, `tl_test_…` for [test mode](#test-mode). |
 | `baseUrl` | `https://tokenledger-api.fly.dev` | Another server, such as a self-hosted or local one. Exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
 | `timeoutMs` | `10000` | Timeout for each attempt, in milliseconds. |
 | `maxRetries` | `2` | Retries for network errors, 5xx responses and `rate_limited`. |
 | `retryDelayMs` | `200` | Base delay for exponential backoff, in milliseconds. |
 | `headers` | none | Extra headers sent with every request. |
 | `fetch` | `globalThis.fetch` | A custom `fetch` implementation. |
+| `onUpgrade` | none | Called once for each distinct [upgrade notice](#rate-limits). |
+
+## Upgrading from 0.2
+
+0.3 changes one return value: `charge` returns `{ balance, chargeId }`
+instead of the balance, so you can [refund](#refund) the charge later.
+Replace `const balance = await ledger.charge(…)` with
+`const { balance } = await ledger.charge(…)`. Everything else is additions:
+`refund`, test keys, `onUpgrade`, and `chargeId` on `meter`'s hold and
+`chargeOnce`'s item.
 
 ## Upgrading from `VaultClient`
 
@@ -796,7 +889,7 @@ from any language that can send HTTPS requests.
 | | |
 | --- | --- |
 | Base URL | `https://tokenledger-api.fly.dev` |
-| Authentication | `Authorization: Bearer tl_live_…` on every `/v1` request |
+| Authentication | `Authorization: Bearer tl_live_…` on every `/v1` request (`tl_test_…` for [test mode](#test-mode)) |
 | Body | JSON with `Content-Type: application/json`. Field names are `snake_case`. |
 | Unknown fields | Refused with 400 `invalid_request`, so a typo like `expiresAt` can't be silently ignored |
 | Credits | Whole numbers, up to 9,007,199,254,740,991 (2^53 − 1) |
@@ -811,6 +904,7 @@ from any language that can send HTTPS requests.
 | `POST` | [`/v1/credits/reserve`](#post-v1creditsreserve) | Put a hold on credits |
 | `POST` | [`/v1/credits/commit`](#post-v1creditscommit) | Charge a hold with what was used |
 | `POST` | [`/v1/credits/release`](#post-v1creditsrelease) | Cancel a hold |
+| `POST` | [`/v1/credits/refund`](#post-v1creditsrefund) | Give back all or part of a committed charge |
 | `GET` | [`/v1/tenants/{tenant_id}/wallet`](#get-v1tenantstenant_idwallet) | Balances and recent ledger entries |
 | `POST` | [`/v1/import`](#post-v1import) | Move customers from another system |
 | `GET`, `PATCH` | [`/v1/settings`](#get-and-patch-v1settings) | Account settings |
@@ -824,7 +918,7 @@ charge twice:
 - **Format:** 1–255 visible ASCII characters. A UUID works, but a key that
   names the action is better, such as `invoice:in_8812` for a top-up or
   `<reservation_id>:commit` for a commit.
-- **Same request again:** send the same key, endpoint and body within 24 hours,
+- **Same request again:** send the same key, endpoint and body within 7 days,
   and the server doesn't act again. It answers with the first response (same
   status, same body) and adds the header `Idempotent-Replayed: true`. That's
   how you retry safely after a timeout.
@@ -1042,6 +1136,52 @@ curl https://tokenledger-api.fly.dev/v1/credits/release \
 
 The errors are the same as for commit.
 
+### `POST /v1/credits/refund`
+
+Gives back all or part of a committed charge, as permanent credits. The
+charge is the reservation that was committed: its `reservation_id`.
+
+```bash
+curl https://tokenledger-api.fly.dev/v1/credits/refund \
+  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+  -H "Idempotency-Key: refund:order_8812" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id": "cus_123", "reservation_id": "fe15aef3-ea17-47b0-a9e6-1e94f20b588b", "credits": 10, "reason": "order cancelled"}'
+```
+
+| Field | | |
+| --- | --- | --- |
+| `tenant_id` | required | |
+| `reservation_id` | required | The committed charge |
+| `credits` | optional | How much to give back. Default: everything not refunded yet |
+| `revoke_item` | optional | `true` also takes back the item a charge-once charge paid for. Allowed on its own (no `credits`) after a full refund |
+| `reason`, `metadata` | optional | Stored on the `REFUND` ledger entry |
+
+```json
+{
+  "reservation_id": "fe15aef3-ea17-47b0-a9e6-1e94f20b588b",
+  "refunded_credits": 10,
+  "total_refunded_credits": 10,
+  "charged_credits": 30,
+  "item_revoked": false,
+  "available_credits": 1468,
+  "reserved_credits": 0,
+  "expiring_credits": 458
+}
+```
+
+- 422 `refund_exceeds_charge`: more than is left to refund. The body has
+  `refundable_credits`.
+- 409 `charge_not_refundable`: the reservation isn't committed (its `status`
+  is in the body).
+- 422 `not_an_item_charge`: `revoke_item` on a charge that paid for no item.
+- 422 `item_not_owned`: `revoke_item` alone on a fully refunded charge whose
+  item is no longer owned through it (already revoked, bought again, or past
+  its retention).
+- 404 `reservation_not_found`: no such charge for this tenant.
+
+A refund isn't counted toward the hourly limit.
+
 ### Charge once per item over HTTP
 
 This is what [`chargeOnce`](#charge-once-per-item) does, step by step:
@@ -1145,6 +1285,8 @@ curl https://tokenledger-api.fly.dev/v1/tenants/cus_123/wallet \
 - `RELEASE`: a hold was cancelled.
 - `EXPIRE`: a hold ran out its TTL.
 - `CREDIT_EXPIRE`: expiring credits reached their date.
+- `REFUND`: credits given back for a committed charge (see
+  [refund](#post-v1creditsrefund)).
 
 `buckets` shows which expiring-credit grants the credits moved from or to.
 
@@ -1254,6 +1396,46 @@ curl -X PATCH https://tokenledger-api.fly.dev/v1/settings \
 
 These need no API key and both answer `{"status": "ok"}`. `/livez` means the
 server is up. `/healthz` also checks that the server can reach its database.
+
+## Performance
+
+Measured on 2026-12-14 against the production API (`tokenledger-api.fly.dev`).
+The setup was one shared-CPU machine in London with 35 direct connections to
+a Postgres database in Ireland. One client ran from Europe, raising the number
+of requests in flight step by step. Each step ran for 15 seconds on an account
+with no rate limits.
+
+A step **passes** only if p95 latency is under 500 ms, p99 is under 1 s, and
+fewer than 2% of requests fail. The table shows the busiest step that passed
+and the first step that failed. Latencies are measured at the client, so they
+include about 40 ms of network between the client and the API.
+
+| Workload | Busiest passing step | Its p95 / p99 | First failing step |
+| --- | --- | --- | --- |
+| `GET /livez` (no database) | 3,900 req/s at 256 in flight | 252 ms / 467 ms | 512 in flight: p95 652 ms |
+| `GET /v1/tenants/{id}/wallet` | 474 req/s at 192 in flight | 410 ms / 626 ms | 256 in flight: p95 546 ms |
+| `reserve` + `commit`, spread over 200 customers | 263 req/s (131 charges/s) at 32 in flight | 134 ms / 176 ms | 48 in flight: p95 794 ms |
+| `reserve` + `commit`, all on one customer | 16 req/s (8 charges/s) at 2 in flight | 169 ms / 210 ms | 4 in flight: p95 577 ms |
+
+These limits are shared by all accounts on the API. These are the numbers for
+the API itself, before any plan limit.
+
+- **Reads are limited by database round trips.** Each read takes 5 round trips
+  between London and Ireland, about 15 ms each, over 35 connections. That
+  works out to about 480 reads a second.
+- **Charges are limited by the machine's CPU quota.** The shared CPU has a
+  burst allowance, and Fly throttles the machine once it is used up, which
+  happened at 48 in flight. No request failed. Instead, latency rose.
+- **One customer is the slowest case.** A charge holds that customer's wallet
+  until it finishes, so heavy traffic on one customer runs one charge at a
+  time. Spread across customers, charges run in parallel.
+- **Above the limit, requests wait instead of failing.** In an earlier run that
+  went further, no request returned an error until about 1,000 were in flight.
+  Past that point, requests timed out at the client's 15 s limit. Keep the
+  SDK's default timeout and retries, so that a slow request is retried with
+  the same idempotency key.
+- **Credits stayed correct.** After each run, every wallet's balance matched
+  the sum of its ledger entries, and no hold was left open.
 
 ## Development
 

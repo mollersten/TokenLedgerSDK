@@ -1,5 +1,5 @@
 // End-to-end checks of the simple functions (addCredits, charge, getBalance,
-// meter, chargeOnce(tenantId, ...), importCustomers) against a running
+// meter, chargeOnce(tenantId, ...), importCustomers, refund) against a running
 // TokenLedger. Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
 // and give it a key for an account without limits (admin create-account
@@ -7,7 +7,7 @@
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/simple.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { DEFAULT_FEATURE, InsufficientCreditsError, TokenLedgerClient, noCharge } from "../index.ts";
+import { DEFAULT_FEATURE, InsufficientCreditsError, TokenLedgerApiError, TokenLedgerClient, noCharge } from "../index.ts";
 
 // These checks create data. Refuse anything but a local server unless told otherwise.
 {
@@ -68,11 +68,13 @@ await check("addCredits refuses a credit amount that is not a positive whole num
 
 // --- charge ------------------------------------------------------------------
 
-await check("charge returns the new balance and records the default feature", async () => {
+await check("charge returns the new balance and a charge id, and records the default feature", async () => {
   const c = customer();
   await ledger.addCredits(c, 100);
-  assert.equal(await ledger.charge(c, 5), 95);
-  assert.equal(await ledger.charge(c, 10, { feature: "report" }), 85);
+  const first = await ledger.charge(c, 5);
+  assert.equal(first.balance, 95);
+  assert.match(first.chargeId, /^[0-9a-f-]{36}$/);
+  assert.equal((await ledger.charge(c, 10, { feature: "report" })).balance, 85);
   const wallet = await ledger.getWallet(c);
   const commits = wallet.recentLedger.filter((e) => e.entryType === "COMMIT").map((e) => e.feature);
   assert.deepEqual(commits.sort(), [DEFAULT_FEATURE, "report"].sort());
@@ -90,9 +92,78 @@ await check("charge throws InsufficientCreditsError and charges nothing when sho
 await check("charge with an idempotencyKey charges once, even from a new client", async () => {
   const c = customer();
   await ledger.addCredits(c, 20);
-  assert.equal(await client().charge(c, 7, { idempotencyKey: `order:${c}` }), 13);
-  assert.equal(await client().charge(c, 7, { idempotencyKey: `order:${c}` }), 13);
+  const first = await client().charge(c, 7, { idempotencyKey: `order:${c}` });
+  const again = await client().charge(c, 7, { idempotencyKey: `order:${c}` });
+  assert.deepEqual(again, first);
+  assert.equal(first.balance, 13);
   assert.equal(await ledger.getBalance(c), 13);
+});
+
+// --- refund ------------------------------------------------------------------
+
+await check("refund gives back all or part of a charge, never more", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 100);
+  const { chargeId } = await ledger.charge(c, 30);
+  assert.equal(await ledger.refund(c, chargeId, { credits: 10, reason: "partial" }), 80);
+  await assert.rejects(
+    ledger.refund(c, chargeId, { credits: 25 }),
+    (e: unknown) => e instanceof TokenLedgerApiError && e.code === "refund_exceeds_charge" && e.status === 422,
+  );
+  assert.equal(await ledger.refund(c, chargeId), 100, "no amount refunds what is left");
+  await assert.rejects(ledger.refund(c, chargeId), (e: unknown) => e instanceof TokenLedgerApiError && e.code === "refund_exceeds_charge");
+  const wallet = await ledger.getWallet(c);
+  assert.equal(wallet.recentLedger.filter((e) => e.entryType === "REFUND").length, 2);
+});
+
+await check("a refund with the same idempotencyKey refunds once", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 50);
+  const { chargeId } = await ledger.charge(c, 20);
+  assert.equal(await client().refund(c, chargeId, { credits: 5, idempotencyKey: `refund:${c}` }), 35);
+  assert.equal(await client().refund(c, chargeId, { credits: 5, idempotencyKey: `refund:${c}` }), 35);
+  assert.equal(await ledger.getBalance(c), 35);
+});
+
+await check("refund with revokeItem makes a chargeOnce item chargeable again", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 10);
+  let chargeId: string | null = null;
+  await ledger.chargeOnce(c, "item:refund", 3, (item) => {
+    chargeId = item.chargeId;
+    return "x";
+  });
+  assert.ok(chargeId);
+  assert.equal(await ledger.refund(c, chargeId!, { revokeItem: true }), 10);
+  let alreadyCharged: boolean | undefined;
+  await ledger.chargeOnce(c, "item:refund", 3, (item) => {
+    alreadyCharged = item.alreadyCharged;
+    return "y";
+  });
+  assert.equal(alreadyCharged, false, "charged again after the refund");
+  assert.equal(await ledger.getBalance(c), 7);
+});
+
+await check("meter's hold carries the charge id to refund", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 20);
+  let chargeId = "";
+  await ledger.meter(c, 5, (use, hold) => {
+    chargeId = hold.chargeId;
+    use(4);
+  });
+  assert.equal(await ledger.refund(c, chargeId), 20);
+});
+
+await check("refund refuses bad amounts before sending anything", async () => {
+  await assert.rejects(ledger.refund(customer(), "00000000-0000-0000-0000-000000000000", { credits: 0 }), TypeError);
+});
+
+await check("testMode follows the kind of key", async () => {
+  const live = new TokenLedgerClient({ baseUrl, apiKey: `tl_live_${"0".repeat(64)}` });
+  const test = new TokenLedgerClient({ baseUrl, apiKey: `tl_test_${"0".repeat(64)}` });
+  assert.equal(live.testMode, false);
+  assert.equal(test.testMode, true);
 });
 
 // --- meter -------------------------------------------------------------------
