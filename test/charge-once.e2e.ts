@@ -1,4 +1,4 @@
-// End-to-end checks of TokenLedgerClient.chargeOnce against a running TokenLedger.
+// End-to-end checks of StrictLedgerClient.chargeOnce against a running StrictLedger.
 // Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
 // and give it a key for an account without limits (admin create-account
@@ -8,9 +8,10 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import {
   InsufficientCreditsError,
-  VaultClient,
-  TokenLedgerApiError,
   TokenLedgerClient,
+  VaultClient,
+  StrictLedgerApiError,
+  StrictLedgerClient,
   noCharge,
 } from "../index.ts";
 
@@ -26,7 +27,7 @@ import {
 
 const apiKey = readFileSync(process.env.TL_KEY_FILE!, "utf8").trim();
 const baseUrl = process.env.TL_BASE_URL ?? "http://127.0.0.1:8080";
-const client = () => new TokenLedgerClient({ baseUrl, apiKey }); // a fresh client = a fresh process
+const client = () => new StrictLedgerClient({ baseUrl, apiKey }); // a fresh client = a fresh process
 const run = Date.now().toString(36);
 const tenant = `e2e_${run}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -132,7 +133,7 @@ await check("gives up with item_charge_in_progress after waitMs", async () => {
   await sleep(100);
   await assert.rejects(
     client().chargeOnce(opts("email:f", { waitMs: 300 }), () => "f"),
-    (e: unknown) => e instanceof TokenLedgerApiError && e.code === "item_charge_in_progress" && e.status === 409,
+    (e: unknown) => e instanceof StrictLedgerApiError && e.code === "item_charge_in_progress" && e.status === 409,
   );
   assert.equal((await slow).charged, true);
   assert.equal(await available(), 70);
@@ -154,7 +155,7 @@ await check("work that outlives the hold is not delivered and not paid", async (
       await sleep(2_200);
       return "g";
     }),
-    (e: unknown) => e instanceof TokenLedgerApiError && e.code === "reservation_not_pending",
+    (e: unknown) => e instanceof StrictLedgerApiError && e.code === "reservation_not_pending",
   );
   assert.equal(aborted, true, "the callback's signal fires at the TTL");
   assert.equal(await available(), 70);
@@ -198,17 +199,27 @@ await check("withCreditHold charges the hold when the balance can't cover the ov
 });
 
 await check("updateSettings sets how long owned items last", async () => {
-  assert.deepEqual(await client().getSettings(), { itemRetentionDays: null });
-  assert.deepEqual(await client().updateSettings({ itemRetentionDays: 90 }), { itemRetentionDays: 90 });
-  assert.deepEqual(await client().getSettings(), { itemRetentionDays: 90 });
-  assert.deepEqual(await client().updateSettings({ itemRetentionDays: null }), { itemRetentionDays: null });
+  // A custom plan has no mode.
+  assert.deepEqual(await client().getSettings(), { itemRetentionDays: null, mode: null });
+  assert.deepEqual(await client().updateSettings({ itemRetentionDays: 90 }), { itemRetentionDays: 90, mode: null });
+  assert.deepEqual(await client().getSettings(), { itemRetentionDays: 90, mode: null });
+  // What getSettings returned can be passed back.
+  assert.deepEqual(await client().updateSettings(await client().getSettings()), { itemRetentionDays: 90, mode: null });
+  assert.deepEqual(await client().updateSettings({ itemRetentionDays: null }), { itemRetentionDays: null, mode: null });
   await assert.rejects(client().updateSettings({ itemRetentionDays: 0 }), TypeError);
+  await assert.rejects(client().updateSettings({}), TypeError);
+  await assert.rejects(
+    client().updateSettings({ mode: "hard_cap" }),
+    (e: unknown) => e instanceof StrictLedgerApiError && e.status === 422 && e.code === "mode_not_available",
+  );
 });
 
-await check("the old Vault* names still work", async () => {
-  const legacy = new VaultClient({ baseUrl, apiKey });
-  assert.ok(legacy instanceof TokenLedgerClient);
-  assert.equal((await legacy.getWallet(tenant)).tenantId, tenant);
+await check("the old Vault* and TokenLedger* names still work", async () => {
+  for (const Legacy of [VaultClient, TokenLedgerClient]) {
+    const legacy = new Legacy({ baseUrl, apiKey });
+    assert.ok(legacy instanceof StrictLedgerClient);
+    assert.equal((await legacy.getWallet(tenant)).tenantId, tenant);
+  }
 });
 
 const wallet = await client().getWallet(tenant);

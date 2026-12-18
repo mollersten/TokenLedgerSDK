@@ -1,13 +1,13 @@
-// End-to-end check of TokenLedgerClient.upgrade: when an account outgrows its
-// plan, its one-time grace period starts and every response points it to the
-// next plan. Start a local server on the local database (never the real one):
+// End-to-end check of StrictLedgerClient.upgrade on the free plan: a burst past
+// its 20 actions is refused with `rate_limited` and a Retry-After, and the
+// refusals point the account to the free trial. Start a local server on the
+// local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
-// and give it a key for a free account with a tiny hourly limit (admin
-// create-account --plan free --hourly-actions 2).
+// and give it a key for a new free account (admin create-account --plan free).
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/upgrade.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { InsufficientCreditsError, TokenLedgerClient } from "../index.ts";
+import { StrictLedgerApiError, StrictLedgerClient } from "../index.ts";
 
 {
   const host = new URL(process.env.TL_BASE_URL ?? "http://127.0.0.1:8080").hostname;
@@ -17,8 +17,10 @@ import { InsufficientCreditsError, TokenLedgerClient } from "../index.ts";
   }
 }
 
+const baseUrl = process.env.TL_BASE_URL ?? "http://127.0.0.1:8080";
 const apiKey = readFileSync(process.env.TL_KEY_FILE!, "utf8").trim();
-const ledger = new TokenLedgerClient({ baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080", apiKey });
+// No retries, so a refusal comes back at once instead of after its Retry-After.
+const ledger = new StrictLedgerClient({ baseUrl, apiKey, maxRetries: 0 });
 const customer = `upgrade_${Date.now().toString(36)}`;
 
 let passed = 0;
@@ -32,45 +34,53 @@ await check("no upgrade notice while within the plan", async () => {
   await ledger.addCredits(customer, 10);
   await ledger.addCredits(customer, 10);
   assert.equal(ledger.upgrade, undefined);
-  assert.equal(ledger.rateLimit?.remaining, 0);
+  assert.equal(ledger.rateLimit, undefined, "the free plan has no hourly limit");
 });
 
-await check("going over starts the grace period and points a free account to the trial", async () => {
-  assert.equal(await ledger.addCredits(customer, 10), 30, "admitted during the grace period");
-  assert.equal(ledger.upgrade?.plan, "trial");
-  const ends = ledger.upgrade?.graceEndsAt;
-  assert.ok(ends instanceof Date);
-  const hours = (ends.getTime() - Date.now()) / 3_600_000;
-  assert.ok(hours > 23.9 && hours <= 24, `grace period of 24 hours, got ${hours}`);
-  assert.deepEqual(ledger.rateLimit?.graceEndsAt, ends);
+let refusal: StrictLedgerApiError | undefined;
+await check("a burst past 20 actions is refused, pointing to the trial", async () => {
+  for (let i = 0; i < 25 && !refusal; i++) {
+    await ledger.addCredits(customer, 1).catch((e: unknown) => {
+      if (!(e instanceof StrictLedgerApiError)) throw e;
+      refusal = e;
+    });
+  }
+  assert.ok(refusal, "refused within 25 actions");
+  assert.equal(refusal.status, 429);
+  assert.equal(refusal.code, "rate_limited");
+  assert.ok(refusal.retryAfterSeconds !== undefined && refusal.retryAfterSeconds >= 1 && refusal.retryAfterSeconds <= 12);
+  assert.ok(refusal.message.includes("5 actions (grants and charges) a minute"), refusal.message);
+  assert.equal(refusal.upgrade?.plan, "trial");
+  assert.equal(refusal.upgrade?.graceEndsAt, undefined, "a quick burst doesn't start the grace period");
 });
 
-await check("reads during the grace period carry the notice too", async () => {
-  assert.equal(await ledger.getBalance(customer), 30);
-  assert.equal(ledger.upgrade?.plan, "trial");
+await check("reads keep working, with a budget of their own", async () => {
+  assert.ok((await ledger.getBalance(customer)) >= 20);
 });
 
 await check("onUpgrade hears each notice once per client, not once per response", async () => {
   const notices: unknown[] = [];
-  const watched = new TokenLedgerClient({
-    baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080",
+  const watched = new StrictLedgerClient({
+    baseUrl,
     apiKey,
+    maxRetries: 0,
     onUpgrade: (notice) => {
       notices.push(notice);
       throw new Error("a failing alert must not break the call");
     },
   });
-  for (let i = 0; i < 3; i++) assert.equal(await watched.getBalance(customer), 30);
+  // (A token may have refilled since: one every 12 seconds.)
+  let refused = 0;
+  for (let i = 0; i < 3; i++) {
+    await watched.addCredits(customer, 1).catch((e: unknown) => {
+      if (!(e instanceof StrictLedgerApiError && e.status === 429)) throw e;
+      refused++;
+    });
+  }
+  assert.ok(refused >= 2, `refused ${refused} of 3`);
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(notices.length, 1);
   assert.equal((notices[0] as { plan: string }).plan, "trial");
-});
-
-await check("an InsufficientCreditsError carries the upgrade notice too", async () => {
-  await assert.rejects(
-    ledger.charge(customer, 1_000),
-    (e: unknown) => e instanceof InsufficientCreditsError && e.upgrade?.plan === "trial",
-  );
 });
 
 console.log(`\n${passed} checks passed`);

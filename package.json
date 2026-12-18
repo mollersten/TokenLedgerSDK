@@ -1,8 +1,8 @@
 {
-  "name": "tokenledger-sdk",
-  "version": "0.3.2",
-  "description": "Zero-dependency TypeScript client for the TokenLedger credit ledger API",
-  "keywords": ["tokenledger", "credits", "usage-based-billing", "metering", "ledger", "entitlements"],
+  "name": "strictledger-sdk",
+  "version": "0.4.0",
+  "description": "Zero-dependency TypeScript client for the StrictLedger credit ledger API",
+  "keywords": ["strictledger", "credits", "usage-based-billing", "metering", "ledger", "entitlements"],
   "license": "MIT",
   "homepage": "https://github.com/mollersten/TokenLedgerSDK#readme",
   "repository": {

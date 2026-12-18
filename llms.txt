@@ -1,26 +1,26 @@
-# TokenLedger SDK (tokenledger-sdk)
+# StrictLedger SDK (strictledger-sdk)
 
 > Usage-based credits for an app's customers: give credits, charge for actions,
 > charge for an item only the first time, meter work whose cost is only known
-> afterwards, and refund charges. A TypeScript SDK on npm (`tokenledger-sdk`),
+> afterwards, and refund charges. A TypeScript SDK on npm (`strictledger-sdk`),
 > plus a JSON HTTP API for backends in other languages.
 
-This file is for AI coding assistants adding TokenLedger to someone's app.
+This file is for AI coding assistants adding StrictLedger to someone's app.
 Follow the rules, use the seven functions, and see the README for anything
 else. The code samples below follow the rules; copy their shape.
 
 ## Rules
 
 1. **Server-side only.** Read the API key from the environment variable
-   `TOKENLEDGER_API_KEY`. Never put it in frontend code (browser bundles,
+   `STRICTLEDGER_API_KEY`. Never put it in frontend code (browser bundles,
    mobile apps, anything shipped to users) or in committed files. If the app
-   has no backend, stop and tell the user: TokenLedger must be called from a
+   has no backend, stop and tell the user: StrictLedger must be called from a
    server-side function, such as an API route, a serverless function or an
    edge function. The frontend calls that function, and the function calls
-   TokenLedger.
-2. **Never invent, print or log the key.** If `TOKENLEDGER_API_KEY` isn't
+   StrictLedger.
+2. **Never invent, print or log the key.** If `STRICTLEDGER_API_KEY` isn't
    set, ask the user to add it to their environment. They get the key with
-   their TokenLedger account.
+   their StrictLedger account.
    - **Key file in git:** if the key lives in a `.env` file, check that
      `.gitignore` lists `.env`, and add it if it doesn't.
    - **Loading it:** load the key the way the app already loads its
@@ -115,7 +115,7 @@ else. The code samples below follow the rules; copy their shape.
    - **Time limit:** `maxCredits` stays held until `work` finishes or
      `ttlSeconds` passes (default 60). Set `ttlSeconds` above the slowest run
      you expect, with a margin. If `work` takes longer, the hold lapses:
-     nothing is charged, `meter` throws `TokenLedgerApiError` with code
+     nothing is charged, `meter` throws `StrictLedgerApiError` with code
      `reservation_not_pending`, and the result is not delivered, even though
      the work may have finished and cost the app money. So don't set it too
      close.
@@ -140,8 +140,8 @@ else. The code samples below follow the rules; copy their shape.
        retried;
      - it threw `InsufficientCreditsError`, `reservation_not_pending`, or the
        work's own error: nothing was charged, so it can be retried;
-     - anything else after the work ran (`TokenLedgerNetworkError`, another
-       TokenLedger error): the charge may have gone through. Mark it
+     - anything else after the work ran (`StrictLedgerNetworkError`, another
+       StrictLedger error): the charge may have gone through. Mark it
        `needs_review` and don't retry it automatically.
 
      An order left `in_progress` by a crash is never retried automatically:
@@ -154,43 +154,47 @@ else. The code samples below follow the rules; copy their shape.
    `{ "error": "not_enough_credits", "balance": error.availableCredits }`,
    not a 500. Don't do the paid work. The frontend should show a "top up"
    prompt.
-   - **Other TokenLedger errors** (`hourly_limit_exceeded`, `rate_limited`,
-     `invalid_api_key`, `TokenLedgerNetworkError`, and the rest) are the
+   - **Other StrictLedger errors** (`hourly_limit_exceeded`, `rate_limited`,
+     `invalid_api_key`, `StrictLedgerNetworkError`, and the rest) are the
      app's problem, not the user's. Answer the end user with a generic 503
      ("temporarily unavailable, try again shortly") and log the details for
-     the owner. Never pass TokenLedger's status, code or message to the
+     the owner. Never pass StrictLedger's status, code or message to the
      frontend: it reveals the app's billing setup.
 9. **Deliver after the call resolves.** With `chargeOnce` and `meter`, do the
    work inside the callback and send the result to the user only after the
    call returns.
 10. **Use a test key outside production.** Every account comes with a test
-    key (`tl_test_…`) next to its live key (`tl_live_…`). Calls with a test key
+    key (`sl_test_…`) next to its live key (`sl_live_…`). Calls with a test key
     reach a separate set of test customers and balances: never the real
-    ones, never billed, never counted toward the plan, with no grace period
-    or upgrade notices. Test keys have fixed limits: 1,000 actions an hour,
-    10 actions and 20 reads a second, and 1,000 customers.
+    ones, never billed, never counted toward the plan, with no grace period,
+    upgrade notices or plan mode. Test keys have fixed limits: 1,000 actions
+    an hour, 10 actions and 20 reads a second, and 1,000 customers.
     - **Where to use which:** use a test key in development, tests and CI,
       and the live key only in production. The code is the same; only
-      `TOKENLEDGER_API_KEY` differs. `ledger.testMode` says which kind the
+      `STRICTLEDGER_API_KEY` differs. `ledger.testMode` says which kind the
       client has. If the user gave only a live key, ask for the test key that
       came with their account before testing anything.
     - **Never test with the live key.** Live calls change real balances and
-      count toward the plan. The free plan allows 120 actions an hour (the
-      "Actions per call" table below shows what counts), at most 5 in one
-      second, and 10 reads a second, and going over starts the account's
-      one-time 24-hour grace period (rule 11).
+      count toward the plan. The free plan allows 5 actions a minute (the
+      "Actions per call" table below shows what counts) with bursts of up to
+      20, and 10 reads a second. Past that, actions get `rate_limited`; an
+      hour with 250 or more actions starts the account's one-time 24-hour
+      grace period instead (rule 11).
     - **Balances:** `getBalance` doesn't count as an action, so the app can
       show the balance after each action. `addCredits` and `refund` return
       the new balance, and `charge` returns `{ balance, chargeId }`; use that
       instead of asking again.
-11. **Tell the account's owner when the plan needs attention.** When an
-    account outgrows its plan, a one-time 24-hour grace period starts and
-    responses carry an upgrade notice:
-    `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, paymentDueBy? }`. Pass
-    `onUpgrade` when creating the client (see Install and set up): the client
-    calls it once for each distinct notice, whether the call that brought it
-    succeeded or failed. `graceEndsAt`, `trialEndsAt` and `paymentDueBy` are
-    `Date` objects; `plan` and `cardUrl` are strings.
+11. **Tell the account's owner when the plan needs attention.** When a free
+    account outgrows its plan (a one-time 24-hour grace period starts),
+    during the free trial, when a plan change is scheduled, and while a
+    payment is due, responses carry an upgrade notice:
+    `{ plan, graceEndsAt?, cardUrl?, trialEndsAt?, changeAt?, paymentDueBy? }`.
+    Pass `onUpgrade` when creating the client (see Install and set up): the
+    client calls it once for each distinct notice, whether the call that
+    brought it succeeded or failed. `graceEndsAt`, `trialEndsAt`, `changeAt`
+    and `paymentDueBy` are `Date` objects; `plan` and `cardUrl` are strings.
+    StrictLedger also emails the owner about the grace period, the trial's
+    quote and plan changes; the notice is for the app's own logs and alerts.
     - **Async is fine, but not awaited:** `onUpgrade` may return a promise.
       The client doesn't wait for it, and ignores what it throws or rejects
       with, so it can't break a request. In a serverless or edge
@@ -212,8 +216,14 @@ else. The code samples below follow the rules; copy their shape.
       it and save a card; include the link. `paymentDueBy` means a payment
       failed and a working card is needed by then, or the account moves to
       the free plan. `trialEndsAt` means a trial is running and billing
-      starts then. The README's "Rate limits" section has the details, if
-      the owner asks.
+      starts then, at `plan`. `changeAt` means the account moves to `plan`
+      then (an upgrade the owner can still decline from the email, or a
+      drop they chose). The README's "Rate limits" section has the details
+      (plans, Flex and Hard Cap mode), if the owner asks.
+    - **Don't change the plan's mode on your own.** `updateSettings({ mode })`
+      switches between Flex (spikes absorbed, the default) and Hard Cap
+      (429 above the plan's rate). It's the owner's choice: only call it if
+      the user asks, and never with a test key (it's refused there).
 12. **Only import when asked.** Use `importCustomers` only when the user is
     moving customers from another billing system.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
@@ -222,31 +232,32 @@ else. The code samples below follow the rules; copy their shape.
 ## Install and set up
 
 ```bash
-npm install tokenledger-sdk
+npm install strictledger-sdk
 ```
 
-Use version 0.3 or later, which has the seven functions below. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:tokenledger-sdk`) and Bun.
+Use version 0.4 or later, which has the seven functions below and the plan notices described here. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
-import { TokenLedgerClient } from "tokenledger-sdk";
+import { StrictLedgerClient } from "strictledger-sdk";
 
-const apiKey = process.env.TOKENLEDGER_API_KEY;
+const apiKey = process.env.STRICTLEDGER_API_KEY;
 if (!apiKey) {
   // Fail at startup, not on the first charge.
-  throw new Error("TOKENLEDGER_API_KEY is not set");
+  throw new Error("STRICTLEDGER_API_KEY is not set");
 }
-export const ledger = new TokenLedgerClient({
+export const ledger = new StrictLedgerClient({
   apiKey,
-  // Tell whoever runs the app when the TokenLedger plan needs attention
+  // Tell whoever runs the app when the StrictLedger plan needs attention
   // (rule 11): with whatever the app already uses to reach its operators.
   onUpgrade: (notice) => {
     const message =
-      `TokenLedger notice (plan: ${notice.plan}).` +
+      `StrictLedger notice (plan: ${notice.plan}).` +
       (notice.cardUrl ? ` Save a card at ${notice.cardUrl}.` : "") +
       (notice.graceEndsAt ? ` Grace period ends ${notice.graceEndsAt.toISOString()}.` : "") +
       (notice.paymentDueBy ? ` A payment failed; fix it by ${notice.paymentDueBy.toISOString()}.` : "") +
-      (notice.trialEndsAt ? ` The trial ends ${notice.trialEndsAt.toISOString()}.` : "");
+      (notice.trialEndsAt ? ` The trial ends ${notice.trialEndsAt.toISOString()}.` : "") +
+      (notice.changeAt ? ` The plan changes ${notice.changeAt.toISOString()}.` : "");
     // Logged first, synchronously: the client reports each notice once, so
     // if the alert below fails or is cut off, the log still has it (the
     // message holds the card link, so keep logs private). An app with no
@@ -255,7 +266,7 @@ export const ledger = new TokenLedgerClient({
     // Works whether alertOwner is async or not, and never throws.
     return Promise.resolve()
       .then(() => alertOwner(message))
-      .catch((error) => console.error("TokenLedger notice alert failed", error));
+      .catch((error) => console.error("StrictLedger notice alert failed", error));
   },
 });
 ```
@@ -265,7 +276,7 @@ email or Slack, async or not. With nothing else, drop the whole `return`
 statement that calls it: the `console.warn` already logs the notice. Never send upgrade notices to end
 users.
 
-The client talks to the hosted API at `https://tokenledger-api.fly.dev` by
+The client talks to the hosted API at `https://strictledger-api.fly.dev` by
 default. It retries network errors and busy responses by itself. Every
 write carries an idempotency key: yours if you pass `idempotencyKey`,
 otherwise one the client makes for that call. Its own retries reuse that
@@ -337,7 +348,7 @@ order.
     item stays unpaid, and the call throws. The next request charges again.
   - Keep `itemKey` as narrow as what's delivered, for example
     `email:${personId}`.
-  - TokenLedger can't list what a customer owns. If the app shows "unlocked"
+  - StrictLedger can't list what a customer owns. If the app shows "unlocked"
     items, record `(customerId, itemKey)` in its own database after
     `chargeOnce` resolves with a charged or owned item, and render from that.
     It can also serve repeat requests from that record without calling
@@ -375,7 +386,7 @@ order.
     action, a cancelled order, a payment provider's refund webhook verified
     as in rule 6), never a request an end user can send freely.
 
-  **Throws** `TokenLedgerApiError`: `refund_exceeds_charge` when nothing (or
+  **Throws** `StrictLedgerApiError`: `refund_exceeds_charge` when nothing (or
   less than asked) is left to refund, `item_not_owned` for a revoke whose
   item is no longer owned through that charge, `charge_not_refundable` when
   the charge never completed, `reservation_not_found` for another customer's
@@ -392,15 +403,15 @@ order.
   `feature`, or `{ itemKey, feature }` when `chargeOnce` passes a feature.
   **Returns** `{ imported, alreadyImported, skipped, failed: [{ id, error, message }] }`.
 
-**Actions per call**, which is what the hourly limit counts:
+**Actions per call**, which is what the plan's limits count:
 
 | Call | Actions |
 | --- | --- |
 | `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
 | `getBalance`, `refund`, `importCustomers` | 0 |
 
-Finishing a charge never counts again, and it's never refused by the hourly
-limit, so a charge that has started always completes.
+Finishing a charge never counts again, and it's let through even at the
+plan's limit, so a charge that has started completes.
 
 Because an owned item still costs an action, don't call `chargeOnce` to
 render pages or lists. Call it when the user asks for the item, and show
@@ -409,8 +420,8 @@ what they already have from the app's own records.
 **Repeat requests:** when the app's own records already show the customer
 unlocked the item (as `findEmail` below records it), it can serve the item
 from them without calling `chargeOnce` at all. That costs no action, which
-matters on the free plan's 120 an hour. The app's records then decide who
-has access, so keep them in step with TokenLedger:
+matters on the free plan's 5 a minute. The app's records then decide who
+has access, so keep them in step with StrictLedger:
 - key the rows the way the item is keyed: the customer, the `chargeOnce`
   feature and the `itemKey`;
 - before a `refund` with `revokeItem: true`, delete the row first, then
@@ -428,20 +439,20 @@ The samples are TypeScript. In plain JavaScript, drop the type annotations.
 every route.
 
 ```ts
-import { InsufficientCreditsError, TokenLedgerApiError, TokenLedgerNetworkError, noCharge } from "tokenledger-sdk";
+import { InsufficientCreditsError, StrictLedgerApiError, StrictLedgerNetworkError, noCharge } from "strictledger-sdk";
 
-// What to send the end user when a TokenLedger call fails (rule 8).
-// InsufficientCreditsError is a TokenLedgerApiError, so it's tested first.
-function ledgerErrorResponse(error: TokenLedgerApiError | TokenLedgerNetworkError): Response {
+// What to send the end user when a StrictLedger call fails (rule 8).
+// InsufficientCreditsError is a StrictLedgerApiError, so it's tested first.
+function ledgerErrorResponse(error: StrictLedgerApiError | StrictLedgerNetworkError): Response {
   if (error instanceof InsufficientCreditsError) {
     return Response.json({ error: "not_enough_credits", balance: error.availableCredits }, { status: 402 });
   }
-  console.error("TokenLedger call failed", error); // for the owner, not the user
+  console.error("StrictLedger call failed", error); // for the owner, not the user
   return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
 }
 
-function isLedgerError(error: unknown): error is TokenLedgerApiError | TokenLedgerNetworkError {
-  return error instanceof TokenLedgerApiError || error instanceof TokenLedgerNetworkError;
+function isLedgerError(error: unknown): error is StrictLedgerApiError | StrictLedgerNetworkError {
+  return error instanceof StrictLedgerApiError || error instanceof StrictLedgerNetworkError;
 }
 
 // Signup bonus: never blocks the signup, safe to run twice, retried for up
@@ -557,7 +568,7 @@ export async function processOrder(userId: string, orderId: string): Promise<Res
     const nothingCharged =
       !workRan ||
       error instanceof InsufficientCreditsError ||
-      (error instanceof TokenLedgerApiError && error.code === "reservation_not_pending") ||
+      (error instanceof StrictLedgerApiError && error.code === "reservation_not_pending") ||
       !isLedgerError(error); // the order's own work failed
     await db.setOrderStatus(orderId, nothingCharged ? "retryable" : "needs_review");
     if (isLedgerError(error)) return ledgerErrorResponse(error);
@@ -583,7 +594,7 @@ export async function refundOrder(orderId: string): Promise<void> {
     // Nothing left to refund: the order cost 0 credits (`use(0)`), or an
     // earlier attempt refunded it and crashed before recording it. Either
     // way it's done.
-    if (!(error instanceof TokenLedgerApiError && error.code === "refund_exceeds_charge")) throw error;
+    if (!(error instanceof StrictLedgerApiError && error.code === "refund_exceeds_charge")) throw error;
   }
   await db.markOrderRefunded(orderId);
 }
@@ -619,7 +630,7 @@ export async function summarize(userId: string, text: string): Promise<Response>
 // page renders; list what a user unlocked from the app's own records.
 export async function findEmail(userId: string, personId: string): Promise<Response> {
   // Already unlocked by this user: served from the app's own records, with no
-  // TokenLedger call (see "Repeat requests": revoking the item deletes the row
+  // StrictLedger call (see "Repeat requests": revoking the item deletes the row
   // first, and with `itemRetentionDays` set, skip this and always charge once).
   const unlocked = await db.getUnlockedEmail(userId, personId);
   if (unlocked != null) return Response.json({ email: unlocked });
@@ -660,17 +671,20 @@ export async function balanceOf(userId: string): Promise<Response> {
 ## Errors
 
 - `InsufficientCreditsError`: not enough credits (HTTP 402). Has
-  `availableCredits`. It is a subclass of `TokenLedgerApiError`, so in a
+  `availableCredits`. It is a subclass of `StrictLedgerApiError`, so in a
   `catch`, test for `InsufficientCreditsError` first; otherwise a 402 is
   handled as a generic error.
-- `TokenLedgerApiError`: any other error answer. Has `status`, `code` and,
+- `StrictLedgerApiError`: any other error answer. Has `status`, `code` and,
   when the plan needs attention, `upgrade` (`onUpgrade` gets it too). Codes
   include:
   - `invalid_api_key` (401): the key is wrong;
-  - `hourly_limit_exceeded` (429): the hourly limit is used up (120 actions
-    on the free plan, 1,000 with a test key), though reads still work;
-  - `rate_limited` (429): more than the plan allows per second. The client
-    already retried it;
+  - `rate_limited` (429): more actions than the plan allows (a minute, with
+    its burst), or reads than it allows a second. The client already waited
+    the `Retry-After` and retried it; `retryAfterSeconds` says when to try
+    again;
+  - `hourly_limit_exceeded` (429): only with a test key (1,000 actions an
+    hour) or on some custom plans: the hourly limit is used up, though reads
+    still work;
   - `reservation_not_pending` (409): `meter` or `chargeOnce` work ran past
     `ttlSeconds`, so nothing was charged. Don't deliver the result;
   - `item_charge_in_progress` (409): another request is charging the same
@@ -694,7 +708,7 @@ export async function balanceOf(userId: string): Promise<Response> {
   - `wallet_busy`, `service_busy` or `timeout` (503): one customer's wallet,
     or the server, stayed too busy. The client already retried. Answer with a 503
     (rule 8); a later retry with the same key is safe.
-- `TokenLedgerNetworkError`: the API couldn't be reached, after the automatic
+- `StrictLedgerNetworkError`: the API couldn't be reached, after the automatic
   retries.
 
 Answer end users with a 402 for `InsufficientCreditsError` and a generic 503
@@ -705,4 +719,4 @@ for everything else (rule 8).
 - [README](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md): the full documentation
 - [Raw README](https://raw.githubusercontent.com/mollersten/TokenLedgerSDK/main/README.md): the same, as plain Markdown
 - [HTTP API](https://github.com/mollersten/TokenLedgerSDK/blob/main/README.md#http-api-any-language): endpoints for non-JavaScript backends
-- [npm package](https://www.npmjs.com/package/tokenledger-sdk)
+- [npm package](https://www.npmjs.com/package/strictledger-sdk)

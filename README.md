@@ -1,6 +1,6 @@
-# TokenLedger TypeScript SDK
+# StrictLedger TypeScript SDK
 
-The TypeScript client for TokenLedger: usage metering, credit wallets and
+The TypeScript client for StrictLedger: usage metering, credit wallets and
 entitlements for your customers. Give each customer
 credits, put a hold on credits before metered work, charge what the work actually
 used, and charge for an item only once, even when a request is retried or a
@@ -13,7 +13,7 @@ process crashes.
 - Safe to retry. Every charge carries an idempotency key, so a retried request
   can never charge a customer twice.
 - Refunds: give back all or part of any charge, never more than it took.
-- Test mode: a test key (`tl_test_…`) reaches separate test customers, never
+- Test mode: a test key (`sl_test_…`) reaches separate test customers, never
   billed, so development and CI never touch real balances.
 - Not using JavaScript? Call the [HTTP API](#http-api-any-language) directly
   from Python, Go, Ruby, PHP, Java, .NET or any other backend.
@@ -46,6 +46,9 @@ process crashes.
 - [Retries, timeouts and idempotency](#retries-timeouts-and-idempotency)
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
+- [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.3](#upgrading-from-03)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Upgrading from `VaultClient`](#upgrading-from-vaultclient)
 - [HTTP API (any language)](#http-api-any-language)
 - [Performance](#performance)
@@ -54,18 +57,18 @@ process crashes.
 ## Install
 
 ```bash
-npm install tokenledger-sdk
+npm install strictledger-sdk
 ```
 
 The package is ESM with TypeScript types included. With pnpm, Yarn or Bun, use
-`pnpm add`, `yarn add` or `bun add`. In Deno, import `npm:tokenledger-sdk`.
+`pnpm add`, `yarn add` or `bun add`. In Deno, import `npm:strictledger-sdk`.
 
 ## Quick start
 
 ```ts
-import { TokenLedgerClient } from "tokenledger-sdk";
+import { StrictLedgerClient } from "strictledger-sdk";
 
-const ledger = new TokenLedgerClient({ apiKey: process.env.TOKENLEDGER_API_KEY! });
+const ledger = new StrictLedgerClient({ apiKey: process.env.STRICTLEDGER_API_KEY! });
 
 await ledger.addCredits("cus_123", 1000); // → 1000
 await ledger.charge("cus_123", 5);        // → { balance: 995, chargeId: "…" }
@@ -75,7 +78,7 @@ await ledger.getBalance("cus_123");       // → 995
 That's it. `"cus_123"` is your own id for the customer: any string, such as a
 user id. The customer's wallet is created the first time you give them credits.
 
-The client talks to the hosted API at `https://tokenledger-api.fly.dev` unless
+The client talks to the hosted API at `https://strictledger-api.fly.dev` unless
 you pass a `baseUrl` (see [Client options](#client-options)).
 
 ## The seven functions
@@ -99,7 +102,7 @@ described under each one. When a customer doesn't have enough credits,
 nothing:
 
 ```ts
-import { InsufficientCreditsError } from "tokenledger-sdk";
+import { InsufficientCreditsError } from "strictledger-sdk";
 
 try {
   await ledger.charge("cus_123", 5);
@@ -243,7 +246,7 @@ from `produce`. The customer isn't charged, and the next request charges
 again:
 
 ```ts
-import { noCharge } from "tokenledger-sdk";
+import { noCharge } from "strictledger-sdk";
 
 const email = await ledger.chargeOnce<string | null>("cus_123", `email:${personId}`, 1, async () => {
   const found = await lookUpEmail(personId);
@@ -307,7 +310,7 @@ const { imported, failed } = await ledger.importCustomers([
 - **Failures:** a customer whose balance changed within 7 days of the last
   run fails with `idempotency_key_mismatch`.
 
-Switch a customer to TokenLedger only after they're imported, and stop
+Switch a customer to StrictLedger only after they're imported, and stop
 spending in the old system first.
 
 ### `refund`
@@ -345,9 +348,9 @@ await ledger.refund("cus_123", chargeId, { credits: 10 });    // or part
   partial refund its own key: the same key with another amount throws
   `idempotency_key_mismatch`. Record refunds in your own database too if a
   retry could come later.
-- **Not counted** toward the hourly limit.
+- **Not counted** as an action.
 
-**Throws** `TokenLedgerApiError` with:
+**Throws** `StrictLedgerApiError` with:
 - `refund_exceeds_charge` (422): less is left to refund than you asked for;
 - `item_not_owned` (422): a revoke whose item is no longer owned through that
   charge;
@@ -360,26 +363,29 @@ await ledger.refund("cus_123", chargeId, { credits: 10 });    // or part
 
 ## Test mode
 
-Every account comes with two kinds of API key:
+Every account comes with two kinds of API key. We email both to you when we
+set up your account; StrictLedger only keeps their hashes, so store them
+right away and delete the email:
 
 | Key | Reaches | Billed | Limits |
 | --- | --- | --- | --- |
-| `tl_live_…` | Your real customers | Yes, by your plan | Your plan's |
-| `tl_test_…` | A separate set of test customers | Never | 1,000 actions an hour, 10 actions and 20 reads a second, 1,000 customers |
+| `sl_live_…` | Your real customers | Yes, by your plan | Your plan's |
+| `sl_test_…` | A separate set of test customers | Never | 1,000 actions an hour, 10 actions and 20 reads a second, 1,000 customers |
 
 The code is the same: only the key differs. Use a test key in development,
 tests and CI, and the live key only in production. Test customers never see
 real balances and real customers never see test ones, even with the same
-customer ids. A test key never starts a grace period or gets upgrade notices.
+customer ids. A test key never starts a grace period, gets upgrade notices,
+emails or a mode, or moves between plans: its limits stay fixed.
 `ledger.testMode` is `true` with a test key.
 
 ## Using an AI coding assistant
 
 You can have Claude Code, Cursor, Copilot or another coding assistant add
-TokenLedger to your app. Give it a prompt like this, with your own prices:
+StrictLedger to your app. Give it a prompt like this, with your own prices:
 
 ```text
-Add TokenLedger to this app. Read https://github.com/mollersten/TokenLedgerSDK/blob/main/llms.txt first and follow its rules.
+Add StrictLedger to this app. Read https://github.com/mollersten/TokenLedgerSDK/blob/main/llms.txt first and follow its rules.
 New users get 100 credits when they sign up. A report costs 5 credits.
 An email lookup costs 1 credit, charged only once per person.
 ```
@@ -388,7 +394,7 @@ An email lookup costs 1 credit, charged only once per person.
 tells them to:
 
 - keep the API key on the server, reading it from the environment variable
-  `TOKENLEDGER_API_KEY`;
+  `STRICTLEDGER_API_KEY`;
 - ask you for prices instead of guessing;
 - use the seven functions;
 - use a test key outside production;
@@ -396,11 +402,11 @@ tells them to:
 - answer "not enough credits" with a clear 402 instead of an error page.
 
 `llms.txt` is also included in the npm package, as
-`node_modules/tokenledger-sdk/llms.txt`.
+`node_modules/strictledger-sdk/llms.txt`.
 
 Before you start, add your API key to your server's environment as
-`TOKENLEDGER_API_KEY`, for example in a `.env` file that git ignores. Give it
-a [test key](#test-mode) (`tl_test_…`) while you build, so nothing the
+`STRICTLEDGER_API_KEY`, for example in a `.env` file that git ignores. Give it
+a [test key](#test-mode) (`sl_test_…`) while you build, so nothing the
 assistant tries touches your real customers, and use the live key only in
 production.
 
@@ -524,7 +530,7 @@ and returns the details as well (`charged`, `alreadyCharged`,
 `creditsCharged`, `commit`):
 
 ```ts
-import { noCharge } from "tokenledger-sdk";
+import { noCharge } from "strictledger-sdk";
 
 const { result: email, charged } = await ledger.chargeOnce<string | null>(
   { tenantId: "cus_123", feature: "email_lookup", itemKey: `email:${personId}`, credits: 1 },
@@ -546,7 +552,7 @@ const { result: email, charged } = await ledger.chargeOnce<string | null>(
   pay. One of them charges while the others wait (up to `waitMs`, default 10
   seconds). Then the others get the item as already paid. If the charging
   attempt failed, the next one charges instead. After `waitMs`, a waiting
-  request throws `TokenLedgerApiError` with code `item_charge_in_progress`.
+  request throws `StrictLedgerApiError` with code `item_charge_in_progress`.
 - Items are owned per tenant. One tenant's purchase never unlocks anything for
   another.
 - Deliver the result only after `chargeOnce` resolves, not from inside the
@@ -565,7 +571,7 @@ By default, an owned item stays owned forever. To charge again after some time,
 for data that goes stale, set
 [`itemRetentionDays`](#account-settings).
 
-Items your customers bought before they moved to TokenLedger are charged again,
+Items your customers bought before they moved to StrictLedger are charged again,
 unless you [import those purchases](#move-customers-from-another-system).
 
 ## Check a balance
@@ -642,7 +648,7 @@ for (const tenant of report.tenants) {
   50,000,000 purchases per UTC day. Past that, customers are reported as failed
   with `import_limit_reached`. Rerun the same import after midnight UTC to
   carry on.
-- **Switching over:** switch a customer to TokenLedger only after they're
+- **Switching over:** switch a customer to StrictLedger only after they're
   imported, and stop spending in the old system first. Otherwise their credits
   could be spent in both places.
 
@@ -655,42 +661,55 @@ await ledger.updateSettings({ itemRetentionDays: 90 });
 // Owned for good (the default).
 await ledger.updateSettings({ itemRetentionDays: null });
 
-const { itemRetentionDays } = await ledger.getSettings();
+// Refuse spikes above the plan's rate with a 429 instead of absorbing them
+// (Basic, Startup and Scale; see Rate limits). "flex" switches back.
+await ledger.updateSettings({ mode: "hard_cap" });
+
+const { itemRetentionDays, mode } = await ledger.getSettings();
 ```
 
-A change takes effect at once for every tenant on the account. Expired
-ownership records are deleted 7 days after they expire. If you set a value by
-mistake, raise it or clear it within that week, and the items are owned
-again.
+A change takes effect at once for every tenant on the account; settings left
+out stay as they are. Expired ownership records are deleted 7 days after they
+expire. If you set a retention by mistake, raise it or clear it within that
+week, and the items are owned again.
+
+`mode` is `null` with a test key and on custom plans (their limits are
+fixed), always `hard_cap` on the free plan, and `flex` during the trial.
+Those can't be changed: sending the mode they already have changes nothing,
+so what `getSettings()` returns can always be passed back to
+`updateSettings`. Any other mode throws `not_available_in_test_mode` with a
+test key, and `mode_not_available` on the free plan, a trial or a custom
+plan (both 422).
 
 ## Errors
 
 | Class | Thrown when | Useful fields |
 | --- | --- | --- |
-| `InsufficientCreditsError` | The tenant can't cover the credits (HTTP 402). Extends `TokenLedgerApiError`, so test for it first. | `availableCredits`, `upgrade` |
-| `TokenLedgerApiError` | The API answered with an error status. | `status`, `code`, `body`, `retryAfterSeconds`, `rateLimit`, `upgrade` |
-| `TokenLedgerNetworkError` | No HTTP response arrived, after all retries. | `cause` |
+| `InsufficientCreditsError` | The tenant can't cover the credits (HTTP 402). Extends `StrictLedgerApiError`, so test for it first. | `availableCredits`, `upgrade` |
+| `StrictLedgerApiError` | The API answered with an error status. | `status`, `code`, `body`, `retryAfterSeconds`, `rateLimit`, `upgrade` |
+| `StrictLedgerNetworkError` | No HTTP response arrived, after all retries. | `cause` |
 
 `reserve` is the exception: it resolves with `{ allowed: false }` instead of
 throwing `InsufficientCreditsError`.
 
 ```ts
-import { InsufficientCreditsError, TokenLedgerApiError } from "tokenledger-sdk";
+import { InsufficientCreditsError, StrictLedgerApiError } from "strictledger-sdk";
 
 try {
   await ledger.withCreditHold({ tenantId, feature: "report", estimateCredits: 50 }, runReport);
 } catch (error) {
   if (error instanceof InsufficientCreditsError) {
     // Show a top-up prompt: error.availableCredits
-  } else if (error instanceof TokenLedgerApiError && error.code === "hourly_limit_exceeded") {
-    // Try again after error.retryAfterSeconds
+  } else if (error instanceof StrictLedgerApiError && error.status === 429) {
+    // Over the plan's rate even after the client's own retries:
+    // try again after error.retryAfterSeconds
   } else {
     throw error;
   }
 }
 ```
 
-Common codes on `TokenLedgerApiError`:
+Common codes on `StrictLedgerApiError`:
 
 | Status | Codes |
 | --- | --- |
@@ -699,18 +718,19 @@ Common codes on `TokenLedgerApiError`:
 | 403 | `account_suspended`, `tenant_limit_reached` |
 | 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found` |
 | 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending`, `charge_not_refundable` |
-| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `not_an_item_charge`, `item_not_owned` |
-| 429 | `rate_limited` (retried automatically), `hourly_limit_exceeded`, `monthly_quota_exceeded`, `import_limit_reached` |
+| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `not_an_item_charge`, `item_not_owned`, `mode_not_available`, `not_available_in_test_mode` |
+| 429 | `rate_limited` (retried automatically), `hourly_limit_exceeded` (test keys and some custom plans), `monthly_quota_exceeded`, `import_limit_reached` |
 | 503 | `wallet_busy`, `service_busy` (retried automatically) |
 
 ## Retries, timeouts and idempotency
 
 - **Safe retries:** every grant, reserve, commit, release, refund and import sends an
   `Idempotency-Key`. The client
-  retries on network errors, 5xx responses and per-second rate limits
-  (`rate_limited`), with the same key and exponential backoff. The server
-  answers a repeated key with the original response, so a retry never charges
-  twice. Hourly and monthly limits aren't retried.
+  retries on network errors and 5xx responses with exponential backoff, and
+  on rate limits (`rate_limited`) after the server's `Retry-After` (at most
+  30 seconds), always with the same key. The server answers a repeated key
+  with the original response, so a retry never charges twice. Hourly and
+  monthly limits aren't retried.
 - **Your own keys:** pass `{ idempotencyKey }` as the last argument to make
   a call idempotent across process restarts as well:
 
@@ -735,65 +755,78 @@ Common codes on `TokenLedgerApiError`:
 
 ## Rate limits
 
-Limits depend on your plan, and are counted in **actions**:
+Limits depend on your plan, and are counted in **actions** a minute:
 
-| Plan | Price | Normal rate | Burst | Reads |
-| --- | --- | --- | --- | --- |
-| Free | $0, no card needed | 120 actions an hour | 5 actions a second | 10 a second |
-| Starter | $19 a month | 2 actions a second | 20 actions a second | 50 a second |
-| Pro | $97 a month | 25 actions a second | 250 actions a second | 250 a second |
-| Scale | $247 a month | 300 actions a second | 1,000 actions a second | 1,000 a second |
-| Trial | 7 days free, with a card | as Scale | as Scale | as Scale |
+| Plan | Price | Rate | Burst | Hourly line | Flex ceiling | Reads |
+| --- | --- | --- | --- | --- | --- | --- |
+| Free | $0, no card needed | 5 a minute | 20 | 300 | none (60 a minute in its grace period) | 10 a second |
+| Basic | $19 a month | 60 a minute | 150 | 3,600 | 300 a minute, bursts of 750 | 50 a second |
+| Startup | $79 a month | 300 a minute | 750 | 18,000 | 1,800 a minute, bursts of 4,000 | 250 a second |
+| Scale | $349 a month | 1,800 a minute | 4,000 | 108,000 | 3,600 a minute, bursts of 7,500 | 1,000 a second |
+| Trial | 7 days free, with a card | as Scale, in Flex mode | | | | |
 
-Larger custom plans are available.
+Larger custom (Enterprise) plans are available.
 
 **What counts as an action:** a call that adds or takes credits.
 - `addCredits`, `charge`, `meter` and `chargeOnce` each count once, and so do
   `grant` and `reserve` in the full API.
 - Finishing a charge doesn't count again, so a started charge can always
   finish.
-- Reading balances, settings and imports don't count as actions. Reads have a
-  per-second limit of their own (the last column).
+- Reading balances, settings and imports don't count as actions. Reads (and
+  settings changes) have a per-second limit of their own (the last column).
 
-**Bursting:** an account may run above its normal rate, up to its burst, for
-1% of the time. More than the burst within one second gives `rate_limited`,
-which the client retries by itself a moment later.
+**How the limits work:** each account has a bucket of actions that holds up
+to its burst and refills at its rate. Each action takes one; with the bucket
+empty, an action gets `rate_limited` (429) with a `Retry-After`, which the
+client waits out and retries by itself, twice. So a free account can do 20
+actions at once, then one every 12 seconds.
 
-**Outgrowing your plan:** the first time an account uses up its share of
-bursting, or the free plan's 120 actions in an hour, a one-time 24-hour grace
-period starts instead of a refusal.
-- **During the grace period**, a paid plan may run at its burst all the time,
-  and a free account may do up to 600 actions an hour.
-- **Every response points to the next plan:** the free trial from Free, Pro
-  from Starter, Scale from Pro, and a custom plan from Scale.
-- **After the grace period**, the plan's limits apply again:
-  - a paid plan that's used up its bursting runs at its normal rate until it
-    has run below it for a while;
-  - a free account gets `hourly_limit_exceeded` until the next hour.
-  - Reads keep working.
+**Flex and Hard Cap mode (paid plans):**
+- **Flex** (the default): the bucket refills at the plan's Flex ceiling, so
+  spikes are absorbed instead of refused. An account above its plan's hourly
+  line in 10 separate clock hours of a billing period moves up a plan: its
+  owner is emailed at once, and 72 hours later the next plan's price applies
+  from the next invoice (no proration) and its limits at once, unless the
+  owner declined. Declining keeps the plan and switches the account to Hard
+  Cap mode at the next renewal. One step per billing period.
+- **Hard Cap**: the plan's own rate and burst. Above them, a 429; the plan
+  never changes on its own.
+- Switch with `updateSettings({ mode: "hard_cap" })` (see
+  [Account settings](#account-settings)), or on the account page the emails
+  link to.
+- **Quiet months:** at each renewal, a Flex account on Startup or Scale whose
+  last period was above the lower plan's hourly line in fewer than 10 hours is
+  emailed an offer to drop to it: the lower price from the next invoice, its
+  limits from then (this month is already paid for). The offer can be muted
+  for 90 days. Basic is never moved to Free.
+
+**The free plan's grace period:** a free account refused when its clock hour
+already has 250 actions, or that reaches 300 in an hour, gets a one-time
+24-hour grace period at 60 actions a minute instead, and its owner is emailed.
+A quick burst test (fewer than 250 actions in the hour) just gets 429s and
+doesn't use it up. After it, the free plan's limits apply again.
 
 **From Free to a paid plan:**
 1. **Card:** while a free account is in its grace period (and on refusals
    after it), responses carry a card link: a Stripe page where the account's
    owner saves a card. Nothing is charged then.
-2. **Trial:** saving the card starts a 7-day free trial on Scale's limits.
-   That's the only way a trial starts, so every trial has a card on file.
-   During the trial, every response says when it ends and which plan the
-   traffic so far fits.
-3. **Plan:** when the trial ends, the account moves to the smallest plan that
-   fits its trial's traffic, and billing starts. A plan fits when its
-   per-second limits would have let all of the trial's traffic through:
-   - no second above the plan's burst, and
-   - no stretch above its normal rate longer than its burst budget allows
-     (about 36 seconds at the full burst; it refills at the normal rate).
+2. **Trial:** saving the card starts a 7-day free trial on Scale's limits, in
+   Flex mode. That's the only way a trial starts, so every trial has a card
+   on file. During the trial, every response says when it ends and which
+   plan the traffic so far fits.
+3. **Quote (day 5):** two days before the trial ends, its plan is picked and
+   frozen, and the owner is emailed the quote with a link to the account page
+   (the traffic chart, and a choice to cap the account at a lower plan in
+   Hard Cap mode). The pick is the 95th percentile of the trial's hourly
+   action counts (quiet hours count as 0, so one-off spikes don't decide
+   it), matched to the smallest plan whose hourly line covers it, at least
+   Basic. A charge is one action. Traffic after the quote never raises it.
+4. **Plan (day 7):** the account moves to the quoted plan, and billing
+   starts.
 
-   So a 10-minute job at 20 actions a second fits Pro, not Starter, even if
-   it runs only once a day. If no plan fits, the account goes on Scale.
-   Traffic here is counted as the per-second limits count it, so a charge is
-   one action.
-   Each account gets one trial. A free account that has had one moves to
-   the plan its last 7 days of traffic fit once it gives a card, and is
-   billed from that day.
+   Each account gets one trial. A free account that has had one moves to the
+   plan its last 7 days of traffic fit once it gives a card, and is billed
+   from that day.
 - **If a payment fails** (when the trial ends, or a monthly renewal), the
   account keeps its plan for 48 hours. Responses carry the card link and the
   deadline, and a new card is charged straight away. If no working card
@@ -811,24 +844,26 @@ Each client remembers only its own last notice, so with several servers each
 may report the same notice once. The dates in a notice are `Date` objects.
 
 ```ts
-import { TokenLedgerClient, type UpgradeNotice } from "tokenledger-sdk";
+import { StrictLedgerClient, type UpgradeNotice } from "strictledger-sdk";
 
-const ledger = new TokenLedgerClient({
-  apiKey: process.env.TOKENLEDGER_API_KEY!,
+const ledger = new StrictLedgerClient({
+  apiKey: process.env.STRICTLEDGER_API_KEY!,
   onUpgrade: (notice) => describe(notice),
 });
 
 function describe(notice: UpgradeNotice) {
   if (notice.paymentDueBy) {
-    console.warn(`TokenLedger: a payment failed. Give a working card at ${notice.cardUrl} before ${notice.paymentDueBy.toISOString()}`);
+    console.warn(`StrictLedger: a payment failed. Give a working card at ${notice.cardUrl} before ${notice.paymentDueBy.toISOString()}`);
+  } else if (notice.changeAt) {
+    console.info(`StrictLedger: the account moves to the ${notice.plan} plan on ${notice.changeAt.toISOString()}`);
   } else if (notice.trialEndsAt) {
-    console.info(`TokenLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
+    console.info(`StrictLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
   } else if (notice.cardUrl) {
     const what = notice.plan === "trial" ? "start the 7-day free trial" : "move to a paid plan, billed from today";
-    console.warn(`TokenLedger: give a card at ${notice.cardUrl} to ${what}`);
+    console.warn(`StrictLedger: give a card at ${notice.cardUrl} to ${what}`);
   } else {
     const { plan, graceEndsAt } = notice;
-    console.warn(`TokenLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
+    console.warn(`StrictLedger: move to the ${plan} plan${graceEndsAt ? ` before ${graceEndsAt.toISOString()}` : ""}`);
   }
 }
 ```
@@ -837,16 +872,17 @@ function describe(notice: UpgradeNotice) {
 
 | Field | When |
 | --- | --- |
-| `plan` | Always: the plan to move to. During the trial, the plan the traffic so far fits. While a payment is due, the plan being paid for |
-| `graceEndsAt` | While the grace period runs |
-| `cardUrl` | From free: with `plan` `trial`, saving a card starts the trial and nothing is charged until it ends; with `plan` `starter`, the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
+| `plan` | Always: the plan to move to. During the trial, the plan the traffic fits (frozen 2 days before it ends). With `changeAt`, the plan the account moves to then. While a payment is due, the plan being paid for |
+| `graceEndsAt` | While a free account's grace period runs |
+| `cardUrl` | From free: with `plan` `trial`, saving a card starts the trial and nothing is charged until it ends; with `plan` `basic`, the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
 | `trialEndsAt` | During the trial |
+| `changeAt` | A scheduled plan change: an upgrade 72 hours after its notice (the owner can decline until then), or a drop at the next renewal |
 | `paymentDueBy` | While a payment is due |
 
 Errors carry the same notice as `error.upgrade`, `InsufficientCreditsError`
 included.
-`ledger.rateLimit` shows where a free account stands against its hourly
-limit, as of the last response:
+`ledger.rateLimit` shows where an account with an hourly limit (a test key,
+or some custom plans) stands against it, as of the last response:
 
 ```ts
 const limit = ledger.rateLimit; // undefined if the account has no hourly limit
@@ -856,28 +892,56 @@ if (limit && limit.remaining < 10) console.warn(`${limit.remaining} actions left
 ## Client options
 
 ```ts
-import { TokenLedgerClient } from "tokenledger-sdk";
+import { StrictLedgerClient } from "strictledger-sdk";
 
-const ledger = new TokenLedgerClient({
-  apiKey: process.env.TOKENLEDGER_API_KEY!, // required
+const ledger = new StrictLedgerClient({
+  apiKey: process.env.STRICTLEDGER_API_KEY!, // required
   baseUrl: "http://127.0.0.1:8080",         // default: the hosted API
   timeoutMs: 10_000,
   maxRetries: 2,
   retryDelayMs: 200,
-  onUpgrade: (notice) => console.warn("TokenLedger plan notice", notice),
+  onUpgrade: (notice) => console.warn("StrictLedger plan notice", notice),
 });
 ```
 
 | Option | Default | |
 | --- | --- | --- |
-| `apiKey` | (required) | Your secret API key: `tl_live_…` for real customers, `tl_test_…` for [test mode](#test-mode). |
-| `baseUrl` | `https://tokenledger-api.fly.dev` | Another server, such as a self-hosted or local one. Exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
+| `apiKey` | (required) | Your secret API key: `sl_live_…` for real customers, `sl_test_…` for [test mode](#test-mode). |
+| `baseUrl` | `https://strictledger-api.fly.dev` | Another server, such as a self-hosted or local one. Exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
 | `timeoutMs` | `10000` | Timeout for each attempt, in milliseconds. |
 | `maxRetries` | `2` | Retries for network errors, 5xx responses and `rate_limited`. |
 | `retryDelayMs` | `200` | Base delay for exponential backoff, in milliseconds. |
 | `headers` | none | Extra headers sent with every request. |
 | `fetch` | `globalThis.fetch` | A custom `fetch` implementation. |
 | `onUpgrade` | none | Called once for each distinct [upgrade notice](#rate-limits). |
+
+## Upgrading from `tokenledger-sdk`
+
+TokenLedger is now StrictLedger, and the package is `strictledger-sdk`:
+
+```bash
+npm uninstall tokenledger-sdk
+npm install strictledger-sdk
+```
+
+Change the imports from `"tokenledger-sdk"` to `"strictledger-sdk"`. The
+classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
+`StrictLedgerNetworkError`; the old `TokenLedger…` names still work but are
+deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
+(`tl_live_`, `tl_test_`) keep working. The API is at
+`https://strictledger-api.fly.dev`, the client's default.
+
+## Upgrading from 0.3
+
+0.4 follows the new plans (Free, Basic, Startup and Scale, with limits a
+minute; see [Rate limits](#rate-limits)), and changes nothing you call:
+- `getSettings()` also returns `mode`, and `updateSettings` takes
+  `{ mode: "flex" | "hard_cap" }`. It now changes only the settings you pass,
+  so `updateSettings({ mode })` leaves `itemRetentionDays` as it is.
+- Upgrade notices name the new plans (`basic`, `startup`, `scale`), and have
+  `changeAt` when a plan change is scheduled.
+- `hourly_limit_exceeded` now comes only with a test key or on some custom
+  plans; the standard plans answer `rate_limited` with a `Retry-After`.
 
 ## Upgrading from 0.2
 
@@ -894,10 +958,10 @@ The classes were renamed. The old names still work but are deprecated:
 
 | Old | New |
 | --- | --- |
-| `VaultClient` | `TokenLedgerClient` |
-| `VaultClientOptions` | `TokenLedgerClientOptions` |
-| `VaultApiError` | `TokenLedgerApiError` |
-| `VaultNetworkError` | `TokenLedgerNetworkError` |
+| `VaultClient`, `TokenLedgerClient` | `StrictLedgerClient` |
+| `VaultClientOptions`, `TokenLedgerClientOptions` | `StrictLedgerClientOptions` |
+| `VaultApiError`, `TokenLedgerApiError` | `StrictLedgerApiError` |
+| `VaultNetworkError`, `TokenLedgerNetworkError` | `StrictLedgerNetworkError` |
 
 ## HTTP API (any language)
 
@@ -907,14 +971,14 @@ from any language that can send HTTPS requests.
 > **Call it from your backend, never from a frontend.** Your API key can spend
 > and grant credits for every one of your customers. Keep it on your server.
 > Your web or mobile frontend talks to your own backend, and your backend talks
-> to TokenLedger.
+> to StrictLedger.
 
 ### Basics
 
 | | |
 | --- | --- |
-| Base URL | `https://tokenledger-api.fly.dev` |
-| Authentication | `Authorization: Bearer tl_live_…` on every `/v1` request (`tl_test_…` for [test mode](#test-mode)) |
+| Base URL | `https://strictledger-api.fly.dev` |
+| Authentication | `Authorization: Bearer sl_live_…` on every `/v1` request (`sl_test_…` for [test mode](#test-mode)) |
 | Body | JSON with `Content-Type: application/json`. Field names are `snake_case`. |
 | Unknown fields | Refused with 400 `invalid_request`, so a typo like `expiresAt` can't be silently ignored |
 | Credits | Whole numbers, up to 9,007,199,254,740,991 (2^53 − 1) |
@@ -987,20 +1051,23 @@ Limits count actions, as described under [Rate limits](#rate-limits):
 - `POST /v1/credits/grant` is one action.
 - `POST /v1/credits/reserve` plus its commit or release is one action, split
   half and half.
-- Reads (`GET`) have a per-second limit of their own.
-- Commits, releases, reads and settings never count toward the hourly limit,
+- Reads (`GET`) and `PATCH /v1/settings` have a per-second limit of their
+  own, so an account at its action limit can still switch modes.
+- Commits, releases, reads and settings never count toward an hourly limit,
   and are never refused by it.
+- Over a limit: 429 with a `Retry-After` header, in seconds.
 
 Responses carry these headers:
 
 | Header | Meaning |
 | --- | --- |
-| `X-RateLimit-Limit` | Free plan only: actions allowed this hour |
-| `X-RateLimit-Remaining` | Free plan only: actions left this hour |
-| `X-RateLimit-Reset` | Free plan only: when the count resets, as Unix time in seconds |
-| `X-RateLimit-Grace-Ends` | While the one-time grace period runs: when it ends, as Unix time in seconds |
-| `X-Upgrade-To` | During the grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `starter`, `pro`, `scale`, or `paid` for a custom plan). During the trial: the plan the traffic so far fits, which the account moves to when the trial ends. While a payment is due: the plan being paid for |
-| `X-Card-Url` | A web page where the account's owner gives a card (Stripe Checkout). Sent from free: with `X-Upgrade-To: trial`, saving a card starts the free trial and nothing is charged until it ends; with `X-Upgrade-To: starter` the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
+| `X-RateLimit-Limit` | Test keys and some custom plans only: actions allowed this hour |
+| `X-RateLimit-Remaining` | With an hourly limit: actions left this hour |
+| `X-RateLimit-Reset` | With an hourly limit: when the count resets, as Unix time in seconds |
+| `X-RateLimit-Grace-Ends` | While a one-time grace period runs: when it ends, as Unix time in seconds |
+| `X-Upgrade-To` | During a free account's grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `basic` once the account has had its trial, `startup`, `scale`, or `paid` for a custom plan). During the trial: the plan the traffic fits (frozen 2 days before it ends), which the account moves to when the trial ends. With `X-Plan-Change-At`: the plan the account moves to then. While a payment is due: the plan being paid for |
+| `X-Plan-Change-At` | A scheduled plan change, as Unix time in seconds: an upgrade 72 hours after its notice email (the owner can decline until then), or a drop to a lower plan at the next renewal |
+| `X-Card-Url` | A web page where the account's owner gives a card (Stripe Checkout). Sent from free: with `X-Upgrade-To: trial`, saving a card starts the free trial and nothing is charged until it ends; with `X-Upgrade-To: basic` the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
 | `X-Trial-Ends` | During the trial: when it ends, as Unix time in seconds |
 | `X-Payment-Due-By` | A payment failed: give a working card at `X-Card-Url` before this time (Unix seconds), or the account moves to the free plan |
 
@@ -1009,8 +1076,8 @@ Responses carry these headers:
 Adds credits to a tenant's wallet. The first grant creates the wallet.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/credits/grant \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/credits/grant \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: signup:cus_123" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "cus_123", "amount": 500, "reason": "monthly allowance", "expires_at": "2026-12-31T23:59:59Z"}'
@@ -1052,8 +1119,8 @@ Puts a hold on credits before metered work starts. The hold is returned
 automatically if it's neither committed nor released within `ttl_seconds`.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/credits/reserve \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/credits/reserve \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: 5f0c9c1e-3a8b-4a4f-9a51-2f9e2c1d7b10" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "cus_123", "feature": "report", "estimate_credits": 50, "ttl_seconds": 120}'
@@ -1094,8 +1161,8 @@ hold, the rest goes back to the tenant. If it used more, the difference is
 taken from the balance.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/credits/commit \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/credits/commit \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: 4d8a9515-00cc-4421-8753-c3996a5d3cda:commit" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "cus_123", "reservation_id": "4d8a9515-00cc-4421-8753-c3996a5d3cda", "actual_credits_used": 42}'
@@ -1140,8 +1207,8 @@ were on hold: they expire instead of going back to the balance.
 Cancels a hold and returns all of it to the tenant.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/credits/release \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/credits/release \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: fe15aef3-ea17-47b0-a9e6-1e94f20b588b:release" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "cus_123", "reservation_id": "fe15aef3-ea17-47b0-a9e6-1e94f20b588b", "reason": "report_failed"}'
@@ -1167,8 +1234,8 @@ Gives back all or part of a committed charge, as permanent credits. The
 charge is the reservation that was committed: its `reservation_id`.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/credits/refund \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/credits/refund \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: refund:order_8812" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id": "cus_123", "reservation_id": "fe15aef3-ea17-47b0-a9e6-1e94f20b588b", "credits": 10, "reason": "order cancelled"}'
@@ -1205,7 +1272,8 @@ curl https://tokenledger-api.fly.dev/v1/credits/refund \
   its retention).
 - 404 `reservation_not_found`: no such charge for this tenant.
 
-A refund isn't counted toward the hourly limit.
+A refund isn't an action: it doesn't count toward the plan's limits or its
+traffic, and is limited like a read.
 
 ### Charge once per item over HTTP
 
@@ -1258,8 +1326,8 @@ Balances, expiring credits, and the 20 most recent ledger entries, newest first.
 URL-encode `tenant_id` if it contains special characters.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/tenants/cus_123/wallet \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY"
+curl https://strictledger-api.fly.dev/v1/tenants/cus_123/wallet \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
 ```json
@@ -1326,8 +1394,8 @@ already bought, or both. See
 when and why.
 
 ```bash
-curl https://tokenledger-api.fly.dev/v1/import \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl https://strictledger-api.fly.dev/v1/import \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: from-stripe-2026-11" \
   -H "Content-Type: application/json" \
   -d '{
@@ -1400,19 +1468,27 @@ listed with their own error and don't stop the rest:
 
 ### `GET` and `PATCH /v1/settings`
 
-`item_retention_days` sets how many days a tenant owns an item it bought (1 to
-36,500). `null` means for good, which is the default. `PATCH` needs no
+Send either field or both; the one left out stays as it is. `PATCH` needs no
 `Idempotency-Key`, since setting the same value twice is harmless.
+- `item_retention_days` sets how many days a tenant owns an item it bought (1
+  to 36,500). `null` means for good, which is the default.
+- `mode` is `flex` or `hard_cap` (see [Rate limits](#rate-limits)), on the
+  Basic, Startup and Scale plans. In answers it's `null` for a test key or a
+  custom plan, `hard_cap` on the free plan and `flex` during the trial; those
+  can't be changed, and sending the mode they already have is accepted and
+  changes nothing. Any other mode is refused with 422
+  `not_available_in_test_mode` for a test key, and `mode_not_available` on
+  the free plan, a trial or a custom plan.
 
 ```bash
-curl -X PATCH https://tokenledger-api.fly.dev/v1/settings \
-  -H "Authorization: Bearer $TOKENLEDGER_API_KEY" \
+curl -X PATCH https://strictledger-api.fly.dev/v1/settings \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"item_retention_days": 90}'
+  -d '{"item_retention_days": 90, "mode": "hard_cap"}'
 ```
 
 ```json
-{ "item_retention_days": 90 }
+{ "item_retention_days": 90, "mode": "hard_cap" }
 ```
 
 `GET /v1/settings` answers the same shape.
@@ -1424,7 +1500,7 @@ server is up. `/healthz` also checks that the server can reach its database.
 
 ## Performance
 
-Measured on 2026-12-14 against the production API (`tokenledger-api.fly.dev`).
+Measured on 2026-12-14 against the production API (then named TokenLedger).
 The setup was one shared-CPU machine in London with 35 direct connections to
 a Postgres database in Ireland. One client ran from Europe, raising the number
 of requests in flight step by step. Each step ran for 15 seconds on an account
@@ -1477,7 +1553,7 @@ npm run typecheck
 
 `npm run build` writes `dist/`. `npm publish` typechecks and builds first.
 
-The end-to-end checks in [`test/`](test) need a TokenLedger server running
+The end-to-end checks in [`test/`](test) need a StrictLedger server running
 locally and an API key in a file. Each file's header says how to run it. They
 refuse to run against anything but a local server.
 

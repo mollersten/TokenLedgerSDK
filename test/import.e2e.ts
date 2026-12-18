@@ -1,11 +1,12 @@
-// End-to-end checks of TokenLedgerClient.importTenants against a running TokenLedger,
-// on a fresh free-plan account (120 actions an hour, 10 requests/s), to show imports don't count.
+// End-to-end checks of StrictLedgerClient.importTenants against a running StrictLedger,
+// on a fresh free-plan account (5 actions a minute, bursts of 20, 10 reads a second), to show
+// imports don't count.
 // Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/import.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { TokenLedgerClient, type ImportTenant } from "../index.ts";
+import { StrictLedgerClient, type ImportTenant } from "../index.ts";
 
 // These checks create accounts' data. Refuse anything but a local server
 // unless explicitly told otherwise.
@@ -19,7 +20,7 @@ import { TokenLedgerClient, type ImportTenant } from "../index.ts";
 
 const apiKey = readFileSync(process.env.TL_KEY_FILE!, "utf8").trim();
 const run = Date.now().toString(36);
-const client = new TokenLedgerClient({ baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080", apiKey });
+const client = new StrictLedgerClient({ baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080", apiKey });
 let passed = 0;
 async function check(name: string, fn: () => Promise<void>) {
   await fn();
@@ -120,18 +121,26 @@ await check("a customer the server refuses is reported, and the others are impor
 });
 
 await check("a request that cannot reach the server is reported per customer, not thrown", async () => {
-  const offline = new TokenLedgerClient({ baseUrl: "http://127.0.0.1:9", apiKey, maxRetries: 0 });
+  const offline = new StrictLedgerClient({ baseUrl: "http://127.0.0.1:9", apiKey, maxRetries: 0 });
   const r = await offline.importTenants(customers.slice(0, 150), { importId: `offline-${run}` });
   assert.equal(r.failed, 150);
   assert.ok(r.tenants.every((t) => t.error === "network_error"));
 });
 
-await check("only actions counted toward the free plan's 120 an hour, not imports or reads", async () => {
-  // Counted so far: the reserves of 2 chargeOnce calls. Their commit and the
-  // getWallet reads (including this one) don't count, and neither do imports.
+await check("only actions count toward the free plan's burst of 20, not imports or reads", async () => {
+  // Counted so far: the 2 chargeOnce calls (a reserve and its commit each
+  // make one action). The imports and the getWallet reads don't count, so
+  // about 18 of the 20 are left (more if the bucket refilled, one every 12 s).
   await client.getWallet(big);
-  assert.equal(client.rateLimit?.limit, 120);
-  assert.equal(client.rateLimit?.remaining, 120 - 2);
+  assert.equal(client.rateLimit, undefined, "the free plan has no hourly limit");
+  const quick = new StrictLedgerClient({ baseUrl: process.env.TL_BASE_URL ?? "http://127.0.0.1:8080", apiKey, maxRetries: 0 });
+  let admitted = 0;
+  for (let i = 0; i < 40; i++) {
+    const ok = await quick.addCredits(`imp_${run}_count`, 1).then(() => true, () => false);
+    if (!ok) break;
+    admitted++;
+  }
+  assert.ok(admitted >= 18 && admitted < 40, `admitted ${admitted}`);
 });
 
 console.log(`\n${passed} checks passed`);

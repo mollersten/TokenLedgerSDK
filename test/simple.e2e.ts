@@ -1,13 +1,13 @@
 // End-to-end checks of the simple functions (addCredits, charge, getBalance,
 // meter, chargeOnce(tenantId, ...), importCustomers, refund) against a running
-// TokenLedger. Start a local server on the local database (never the real one):
+// StrictLedger. Start a local server on the local database (never the real one):
 //   (cd ../backend && BIND_ADDR=127.0.0.1:8080 scripts/with-local-db.sh cargo run --bin backend)
 // and give it a key for an account without limits (admin create-account
 // --plan paid --hourly-actions unlimited --monthly-actions unlimited --rate-limit unlimited).
 // usage: TL_BASE_URL=http://127.0.0.1:8080 TL_KEY_FILE=path/to/key node test/simple.e2e.ts
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { DEFAULT_FEATURE, InsufficientCreditsError, TokenLedgerApiError, TokenLedgerClient, noCharge } from "../index.ts";
+import { DEFAULT_FEATURE, InsufficientCreditsError, StrictLedgerApiError, StrictLedgerClient, noCharge } from "../index.ts";
 
 // These checks create data. Refuse anything but a local server unless told otherwise.
 {
@@ -20,7 +20,7 @@ import { DEFAULT_FEATURE, InsufficientCreditsError, TokenLedgerApiError, TokenLe
 
 const apiKey = readFileSync(process.env.TL_KEY_FILE!, "utf8").trim();
 const baseUrl = process.env.TL_BASE_URL ?? "http://127.0.0.1:8080";
-const client = () => new TokenLedgerClient({ baseUrl, apiKey }); // a fresh client = a fresh process
+const client = () => new StrictLedgerClient({ baseUrl, apiKey }); // a fresh client = a fresh process
 const ledger = client();
 const run = Date.now().toString(36);
 let n = 0;
@@ -108,10 +108,10 @@ await check("refund gives back all or part of a charge, never more", async () =>
   assert.equal(await ledger.refund(c, chargeId, { credits: 10, reason: "partial" }), 80);
   await assert.rejects(
     ledger.refund(c, chargeId, { credits: 25 }),
-    (e: unknown) => e instanceof TokenLedgerApiError && e.code === "refund_exceeds_charge" && e.status === 422,
+    (e: unknown) => e instanceof StrictLedgerApiError && e.code === "refund_exceeds_charge" && e.status === 422,
   );
   assert.equal(await ledger.refund(c, chargeId), 100, "no amount refunds what is left");
-  await assert.rejects(ledger.refund(c, chargeId), (e: unknown) => e instanceof TokenLedgerApiError && e.code === "refund_exceeds_charge");
+  await assert.rejects(ledger.refund(c, chargeId), (e: unknown) => e instanceof StrictLedgerApiError && e.code === "refund_exceeds_charge");
   const wallet = await ledger.getWallet(c);
   assert.equal(wallet.recentLedger.filter((e) => e.entryType === "REFUND").length, 2);
 });
@@ -160,8 +160,8 @@ await check("refund refuses bad amounts before sending anything", async () => {
 });
 
 await check("testMode follows the kind of key", async () => {
-  const live = new TokenLedgerClient({ baseUrl, apiKey: `tl_live_${"0".repeat(64)}` });
-  const test = new TokenLedgerClient({ baseUrl, apiKey: `tl_test_${"0".repeat(64)}` });
+  const live = new StrictLedgerClient({ baseUrl, apiKey: `sl_live_${"0".repeat(64)}` });
+  const test = new StrictLedgerClient({ baseUrl, apiKey: `sl_test_${"0".repeat(64)}` });
   assert.equal(live.testMode, false);
   assert.equal(test.testMode, true);
 });

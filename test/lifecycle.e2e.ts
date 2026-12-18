@@ -1,7 +1,9 @@
-// End-to-end check of the account lifecycle through TokenLedgerClient.upgrade:
-// a free account outgrows its plan, gives a card at upgrade.cardUrl, runs its
-// trial (upgrade.trialEndsAt and the plan it heads for), moves to its plan
-// when the trial ends, and a failed payment is fixed with a new card.
+// End-to-end check of the account lifecycle through StrictLedgerClient.upgrade:
+// a free account is refused past its burst and pointed to the trial, gets a
+// grace period, gives a card at upgrade.cardUrl, runs its trial
+// (upgrade.trialEndsAt and the plan it heads for), moves to its plan when the
+// trial ends, switches its mode, and a failed payment is fixed with a new
+// card.
 //
 // Self-contained and local only: it starts a fake Stripe on 127.0.0.1, builds
 // and starts the backend on the local database (scripts/with-local-db.sh, so
@@ -14,12 +16,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { TokenLedgerClient, TokenLedgerApiError } from "../index.ts";
+import { InsufficientCreditsError, StrictLedgerClient, StrictLedgerApiError } from "../index.ts";
 
 const backendDir = fileURLToPath(new URL("../../backend/", import.meta.url));
 const localDb = `${backendDir}scripts/with-local-db.sh`;
 const WEBHOOK_SECRET = "whsec_e2e_local";
-const PRICES: Record<string, number> = { price_e2e_starter: 1_900, price_e2e_pro: 9_700, price_e2e_scale: 24_700 };
+const PRICES: Record<string, number> = { price_e2e_basic: 1_900, price_e2e_startup: 7_900, price_e2e_scale: 34_900 };
 
 // --- A fake Stripe -----------------------------------------------------------
 
@@ -30,7 +32,7 @@ interface Recorded {
 }
 const stripeCalls: Recorded[] = [];
 const customers: string[] = [];
-const subscriptions: { id: string; customer: string; price: string; status: string }[] = [];
+const subscriptions: { id: string; customer: string; price: string; status: string; start: number }[] = [];
 let nextId = 0;
 
 function answer(res: ServerResponse, status: number, body: unknown) {
@@ -52,7 +54,15 @@ async function fakeStripe(req: IncomingMessage, res: ServerResponse) {
     url.pathname === "/v1/checkout/sessions"
       ? `${method} ${url.pathname}`
       : `${method} /${parts.map((p, i) => (i >= 2 && i % 2 === 0 ? ":id" : p)).join("/")}`;
-  const sub = (s: (typeof subscriptions)[number]) => ({ ...s, items: { data: [{ price: { id: s.price } }] } });
+  // Its item and billing period, as in the pinned API version.
+  const sub = (s: (typeof subscriptions)[number]) => ({
+    id: s.id,
+    customer: s.customer,
+    status: s.status,
+    items: {
+      data: [{ id: `si_${s.id}`, price: { id: s.price }, current_period_start: s.start, current_period_end: s.start + 30 * 86_400 }],
+    },
+  });
   switch (route) {
     case "POST /v1/customers": {
       customers.push(`cus_e2e${id}`);
@@ -76,9 +86,19 @@ async function fakeStripe(req: IncomingMessage, res: ServerResponse) {
       return answer(res, 200, { object: "list", data });
     }
     case "POST /v1/subscriptions": {
-      const created = { id: `sub_e2e${id}`, customer: form.get("customer") ?? "", price: form.get("items[0][price]") ?? "", status: "active" };
+      const created = {
+        id: `sub_e2e${id}`,
+        customer: form.get("customer") ?? "",
+        price: form.get("items[0][price]") ?? "",
+        status: "active",
+        start: Math.floor(Date.now() / 1000),
+      };
       subscriptions.push(created);
       return answer(res, 200, sub(created));
+    }
+    case "GET /v1/subscriptions/:id": {
+      const found = subscriptions.find((s) => s.id === parts[2]);
+      return found ? answer(res, 200, sub(found)) : answer(res, 404, { error: { type: "invalid_request_error", message: "No such subscription" } });
     }
     case "POST /v1/invoices/:id/pay":
       return answer(res, 200, { id: parts[2], status: "paid" });
@@ -117,8 +137,8 @@ const env = {
   STRIPE_API_BASE: `http://127.0.0.1:${stripePort}`,
   STRIPE_SECRET_KEY: "sk_test_e2e_local",
   STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
-  STRIPE_PRICE_STARTER: "price_e2e_starter",
-  STRIPE_PRICE_PRO: "price_e2e_pro",
+  STRIPE_PRICE_BASIC: "price_e2e_basic",
+  STRIPE_PRICE_STARTUP: "price_e2e_startup",
   STRIPE_PRICE_SCALE: "price_e2e_scale",
   BILLING_INTERVAL_MS: "300",
   AUTH_CACHE_TTL_MS: "0",
@@ -153,12 +173,17 @@ function admin(...args: string[]): string {
   return run.stdout;
 }
 
-const created = admin("create-account", "--name", "lifecycle e2e", "--plan", "free", "--hourly-actions", "2", "--grace-hourly-actions", "3");
+// Without --email, so the key is printed rather than emailed (with --email,
+// create-account sends the keys through Resend).
+const created = admin("create-account", "--name", "lifecycle e2e", "--plan", "free");
 const accountId = /Created account (\S+)/.exec(created)?.[1];
-const apiKey = /(tl_live_[0-9a-f]{64})/.exec(created)?.[1];
+const apiKey = /(sl_live_[0-9a-f]{64})/.exec(created)?.[1];
 assert.ok(accountId && apiKey, created);
+admin("set-email", "--account", accountId, "--email", "owner@example.test");
 
-const ledger = new TokenLedgerClient({ baseUrl, apiKey });
+const ledger = new StrictLedgerClient({ baseUrl, apiKey });
+// No retries, so a refusal comes back at once instead of after its Retry-After.
+const quick = new StrictLedgerClient({ baseUrl, apiKey, maxRetries: 0 });
 const customer = `lifecycle_${Date.now().toString(36)}`;
 
 async function playStripe(type: string, object: Record<string, unknown>) {
@@ -190,23 +215,33 @@ await check("no notice while within the free plan", async () => {
   assert.equal(ledger.upgrade, undefined);
 });
 
-await check("outgrowing it gives a card link for the trial", async () => {
-  await ledger.addCredits(customer, 10);
-  assert.equal(ledger.upgrade?.plan, "trial");
-  assert.ok(ledger.upgrade?.graceEndsAt instanceof Date);
-  cardUrl = ledger.upgrade?.cardUrl ?? "";
+await check("a burst past the free plan is refused, with a card link for the trial", async () => {
+  let refusal: StrictLedgerApiError | undefined;
+  for (let i = 0; i < 25 && !refusal; i++) {
+    await quick.addCredits(customer, 1).catch((e: unknown) => {
+      if (!(e instanceof StrictLedgerApiError)) throw e;
+      refusal = e;
+    });
+  }
+  assert.ok(refusal, "refused within 25 actions");
+  assert.equal(refusal.code, "rate_limited");
+  assert.ok((refusal.retryAfterSeconds ?? 0) >= 1);
+  assert.equal(refusal.upgrade?.plan, "trial");
+  cardUrl = refusal.upgrade?.cardUrl ?? "";
   assert.match(cardUrl, new RegExp(`^${baseUrl}/billing/card/[0-9a-f]{32}$`));
+  assert.ok(refusal.message.includes(`give a card at ${cardUrl}`), refusal.message);
 });
 
-await check("refusals carry the card link too, in the message as well", async () => {
-  // The grace period allows 3 actions this hour, all used.
-  const error = await ledger.addCredits(customer, 10).then(
-    () => assert.fail("expected the hourly limit"),
-    (e: unknown) => e,
+await check("during a grace period it runs at 60 a minute, and every response says so", async () => {
+  admin("extend-grace", "--account", accountId, "--hours", "24");
+  await quick.addCredits(customer, 1);
+  assert.equal(quick.upgrade?.plan, "trial");
+  const hours = ((quick.upgrade?.graceEndsAt?.getTime() ?? 0) - Date.now()) / 3_600_000;
+  assert.ok(hours > 23.9 && hours <= 24, `24 hours, got ${hours}`);
+  await assert.rejects(
+    quick.charge(customer, 1_000_000),
+    (e: unknown) => e instanceof InsufficientCreditsError && e.upgrade?.plan === "trial",
   );
-  assert.ok(error instanceof TokenLedgerApiError && error.code === "hourly_limit_exceeded");
-  assert.equal(error.upgrade?.cardUrl, cardUrl);
-  assert.ok(error.message.includes(`give a card at ${cardUrl}`), error.message);
 });
 
 await check("the card link opens a Stripe page that saves a card", async () => {
@@ -227,11 +262,11 @@ await check("a saved card starts the 7-day trial, heading for the plan its traff
     setup_intent: "seti_e2e",
   });
   await ledger.getBalance(customer);
-  assert.equal(ledger.upgrade?.plan, "starter");
+  assert.equal(ledger.upgrade?.plan, "basic", "quiet traffic fits Basic");
   const days = ((ledger.upgrade?.trialEndsAt?.getTime() ?? 0) - Date.now()) / 86_400_000;
   assert.ok(days > 6.99 && days <= 7, `a 7-day trial, got ${days}`);
   assert.equal(ledger.upgrade?.cardUrl, undefined);
-  assert.equal(await ledger.addCredits(customer, 10), 40, "on the trial's limits, past the free plan's");
+  for (let i = 0; i < 30; i++) await quick.addCredits(customer, 1); // on the trial's limits, past the free plan's
 });
 
 await check("when the trial ends the account moves to its plan and billing starts", async () => {
@@ -243,14 +278,26 @@ await check("when the trial ends the account moves to its plan and billing start
   // (Only ours: the local database may hold other ended trials, which this
   // server bills through the fake too.)
   const ours = subscriptions.filter((s) => s.customer === customers[0]);
-  assert.deepEqual(ours.map((s) => s.price), ["price_e2e_starter"]);
+  assert.deepEqual(ours.map((s) => s.price), ["price_e2e_basic"]);
+});
+
+await check("the plan's mode can be switched, and the account page shows it", async () => {
+  assert.deepEqual(await ledger.getSettings(), { itemRetentionDays: null, mode: "flex" });
+  assert.deepEqual(await ledger.updateSettings({ mode: "hard_cap" }), { itemRetentionDays: null, mode: "hard_cap" });
+  const page = await fetch(cardUrl.replace("/billing/card/", "/billing/account/"));
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const html = await page.text();
+  assert.ok(html.includes("Basic") && html.includes("Hard Cap"), html);
+  assert.deepEqual(await ledger.updateSettings({ mode: "flex" }), { itemRetentionDays: null, mode: "flex" });
 });
 
 await check("a failed renewal gives 48 hours and the card link", async () => {
   const sub = subscriptions.find((s) => s.customer === customers[0]);
   await playStripe("invoice.payment_failed", { id: "in_e2e", customer: customers[0], subscription: sub?.id });
   await ledger.getBalance(customer);
-  assert.equal(ledger.upgrade?.plan, "starter");
+  assert.equal(ledger.upgrade?.plan, "basic");
   assert.equal(ledger.upgrade?.cardUrl, cardUrl);
   const hours = ((ledger.upgrade?.paymentDueBy?.getTime() ?? 0) - Date.now()) / 3_600_000;
   assert.ok(hours > 47.9 && hours <= 48, `48 hours, got ${hours}`);

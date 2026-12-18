@@ -3,7 +3,7 @@ name: CI
 # Typechecks the SDK on every push and pull request.
 #
 # Typecheck only. The end-to-end checks in test/*.e2e.ts need a running
-# TokenLedger server and an API key, so they are deliberately not run in CI
+# StrictLedger server and an API key, so they are deliberately not run in CI
 # yet. CI has no secrets.
 
 on:
