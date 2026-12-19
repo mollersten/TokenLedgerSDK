@@ -788,7 +788,9 @@ actions at once, then one every 12 seconds.
   owner is emailed at once, and 72 hours later the next plan's price applies
   from the next invoice (no proration) and its limits at once, unless the
   owner declined. Declining keeps the plan and switches the account to Hard
-  Cap mode at the next renewal. One step per billing period.
+  Cap mode at the next renewal. One step per billing period. A period's
+  hours count until 72 hours before its renewal; later ones count toward the
+  next period.
 - **Hard Cap**: the plan's own rate and burst. Above them, a 429; the plan
   never changes on its own.
 - Switch with `updateSettings({ mode: "hard_cap" })` (see
@@ -799,6 +801,9 @@ actions at once, then one every 12 seconds.
   emailed an offer to drop to it: the lower price from the next invoice, its
   limits from then (this month is already paid for). The offer can be muted
   for 90 days. Basic is never moved to Free.
+- **Renewal reminder:** 72 hours before each renewal, the owner is emailed
+  its date and the amount to be charged, including a plan change that lands
+  before it (and what declining a running upgrade would charge instead).
 
 **The free plan's grace period:** a free account refused when its clock hour
 already has 250 actions, or that reaches 300 in an hour, gets a one-time
