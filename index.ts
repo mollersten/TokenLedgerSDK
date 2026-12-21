@@ -641,7 +641,7 @@ export interface UpgradeNotice {
    *   fits (frozen 2 days before the trial ends, when the owner is emailed the
    *   quote). The account moves to it, and is billed for it with the card it
    *   gave to start the trial, when the trial ends (`trialEndsAt`). (A trial
-   *   from before trials needed a card has none, and says `free`.)
+   *   that was cancelled says `free`.)
    * - a scheduled change (`changeAt`): the plan the account moves to then;
    * - when a paid plan is outgrown: `startup` (from basic), `scale` (from
    *   startup) or `paid` (a custom plan, from scale);

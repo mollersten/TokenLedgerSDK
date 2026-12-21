@@ -19,8 +19,9 @@ else. The code samples below follow the rules; copy their shape.
    edge function. The frontend calls that function, and the function calls
    StrictLedger.
 2. **Never invent, print or log the key.** If `STRICTLEDGER_API_KEY` isn't
-   set, ask the user to add it to their environment. They get the key with
-   their StrictLedger account.
+   set, ask the user to add it to their environment. They make their keys on
+   their dashboard, https://strictledger.com/dashboard: a live key, and a
+   sandbox key for development.
    - **Key file in git:** if the key lives in a `.env` file, check that
      `.gitignore` lists `.env`, and add it if it doesn't.
    - **Loading it:** load the key the way the app already loads its

@@ -377,9 +377,11 @@ await ledger.refund("cus_123", chargeId, { credits: 10 });    // or part
 
 ## Test mode
 
-Every account comes with two kinds of API key. We email both to you when we
-set up your account; StrictLedger only keeps their hashes, so store them
-right away and delete the email:
+Every account has two kinds of API key. Both are on your
+[dashboard](https://strictledger.com/dashboard) the first time you log in.
+They're shown in full only then, as StrictLedger keeps just a hash of each,
+so store them right away. You can make new keys and revoke old ones there at
+any time:
 
 | Key | Reaches | Billed | Limits |
 | --- | --- | --- | --- |
@@ -1146,9 +1148,18 @@ doesn't use it up. After it, the free plan's limits apply again.
 4. **Plan (day 7):** the account moves to the quoted plan, and billing
    starts.
 
+   To stop, cancel on your [dashboard](https://strictledger.com/dashboard)
+   before then: the trial still runs to its end, nothing is charged, and
+   the account moves to the free plan. Meanwhile responses give `free` as the
+   plan after the trial.
+
    Each account gets one trial. A free account that has had one moves to the
    plan its last 7 days of traffic fit once it gives a card, and is billed
    from that day.
+- **Cancelling a paid plan** works the same way, on the dashboard: it keeps
+  working until the end of the month you've paid for, nothing more is
+  charged, and you can undo it until then. After that the account is on the
+  free plan, with its customers, balances and history.
 - **If a payment fails** (when the trial ends, or a monthly renewal), the
   account keeps its plan for 48 hours. Responses carry the card link and the
   deadline, and a new card is charged straight away. If no working card
@@ -1179,7 +1190,7 @@ function describe(notice: UpgradeNotice) {
   } else if (notice.changeAt) {
     console.info(`StrictLedger: the account moves to the ${notice.plan} plan on ${notice.changeAt.toISOString()}`);
   } else if (notice.trialEndsAt) {
-    console.info(`StrictLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan, billed monthly`);
+    console.info(`StrictLedger: the trial ends ${notice.trialEndsAt.toISOString()}; then the ${notice.plan} plan${notice.plan === "free" ? "" : ", billed monthly"}`);
   } else if (notice.cardUrl) {
     const what = notice.plan === "trial" ? "start the 7-day free trial" : "move to a paid plan, billed from today";
     console.warn(`StrictLedger: give a card at ${notice.cardUrl} to ${what}`);
@@ -1438,7 +1449,7 @@ Responses carry these headers:
 | `X-RateLimit-Remaining` | With an hourly limit: actions left this hour |
 | `X-RateLimit-Reset` | With an hourly limit: when the count resets, as Unix time in seconds |
 | `X-RateLimit-Grace-Ends` | While a one-time grace period runs: when it ends, as Unix time in seconds |
-| `X-Upgrade-To` | During a free account's grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `basic` once the account has had its trial, `startup`, `scale`, or `paid` for a custom plan). During the trial: the plan the traffic fits (frozen 2 days before it ends), which the account moves to when the trial ends. With `X-Plan-Change-At`: the plan the account moves to then. While a payment is due: the plan being paid for |
+| `X-Upgrade-To` | During a free account's grace period, and with refusals by the plan's limits: the plan to move to (`trial`, `basic` once the account has had its trial, `startup`, `scale`, or `paid` for a custom plan). During the trial: the plan the traffic fits (frozen 2 days before it ends), which the account moves to when the trial ends, or `free` if the trial was cancelled. With `X-Plan-Change-At`: the plan the account moves to then. While a payment is due: the plan being paid for |
 | `X-Plan-Change-At` | A scheduled plan change, as Unix time in seconds: an upgrade 72 hours after its notice email (the owner can decline until then), or a drop to a lower plan at the next renewal |
 | `X-Card-Url` | A web page where the account's owner gives a card (Stripe Checkout). Sent from free: with `X-Upgrade-To: trial`, saving a card starts the free trial and nothing is charged until it ends; with `X-Upgrade-To: basic` the account has had its trial, so saving a card moves it to the plan its last 7 days fit and bills it at once. And while a payment is due |
 | `X-Trial-Ends` | During the trial: when it ends, as Unix time in seconds |
