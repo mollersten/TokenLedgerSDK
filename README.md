@@ -40,6 +40,8 @@ process crashes.
 - [Meter work: hold, then charge](#meter-work-hold-then-charge)
 - [Charge once per item](#charge-once-per-item)
 - [Check a balance](#check-a-balance)
+- [Take back a grant](#take-back-a-grant)
+- [Export the ledger and balances](#export-the-ledger-and-balances)
 - [Move customers from another system](#move-customers-from-another-system)
 - [Account settings](#account-settings)
 - [Errors](#errors)
@@ -47,6 +49,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.4](#upgrading-from-04)
 - [Upgrading from 0.3](#upgrading-from-03)
 - [Upgrading from 0.2](#upgrading-from-02)
 - [Upgrading from `VaultClient`](#upgrading-from-vaultclient)
@@ -418,6 +421,9 @@ behind them:
 - [expiring credits per grant](#give-credits);
 - [holds you commit or release yourself](#reserve-commit-and-release);
 - [detailed results from `chargeOnce`](#charge-once-per-item);
+- [taking back a grant](#take-back-a-grant) when its payment is refunded;
+- [exporting the ledger and every balance](#export-the-ledger-and-balances),
+  for your accounting or data warehouse;
 - [imports with expiring balances and purchase prices](#move-customers-from-another-system);
 - [settings](#account-settings), [errors](#errors) and
   [retries](#retries-timeouts-and-idempotency).
@@ -587,6 +593,93 @@ wallet.creditBuckets;     // expiring credits per grant, soonest first
 wallet.recentLedger;      // the 20 most recent ledger entries
 ```
 
+## Take back a grant
+
+When the payment that bought credits is refunded or disputed, take back what
+is still unspent of that grant. Store the grant's id (`ledgerEntryId`) with
+the payment:
+
+```ts
+const { ledgerEntryId } = await ledger.grant({ tenantId: "cus_123", amount: 1_000, reason: "top-up" });
+// store ledgerEntryId with the payment, e.g. on your Stripe payment record
+
+// Later, when that payment is refunded:
+const result = await ledger.revokeGrant("cus_123", ledgerEntryId, {
+  reason: "payment refunded",
+  idempotencyKey: `revoke:${refundId}`,
+});
+result.revokedCredits;      // taken back by this call
+result.totalRevokedCredits; // taken back from this grant so far
+result.balance;             // the customer's balance now
+```
+
+- **Only unspent credits:** credits already spent stay spent, and the total
+  taken back never exceeds what the grant gave. Without `credits`, it takes
+  back everything of the grant that is unspent.
+- **Expiring grants:** what is left of that grant's own credits. Nothing once
+  they have expired.
+- **Credits that never expire** are pooled, so it is what is left of the
+  grant, up to the customer's permanent credits. For example, after two
+  top-ups of 100 credits each and 150 credits spent, 50 are left, so either
+  grant can give back at most 50.
+- **Held credits:** credits on hold for a pending charge aren't unspent yet.
+  They can be taken back once the charge finishes and returns them.
+- **Lost the id?** The grant is the `GRANT` entry in `getWallet().recentLedger`
+  or in the [export](#export-the-ledger-and-balances); its `id` is the
+  grant id.
+- **Errors:** `revoke_exceeds_unspent` (422) when nothing, or less than
+  `credits`, is unspent (the body has `revocable_credits`), `grant_not_found`
+  (404) for an id that isn't this customer's grant, and `wallet_not_found`
+  (404) for a customer never given credits.
+- **Not an action:** like a refund, it doesn't count toward your plan's
+  limits.
+
+## Export the ledger and balances
+
+Every ledger entry of every customer, a page at a time, for your accounting,
+your data warehouse or a reconciliation:
+
+```ts
+let cursor = await loadCursor(); // undefined the first time
+for await (const page of ledger.exportLedger({ cursor })) {
+  await saveEntries(page.entries);
+  if (page.nextCursor) await saveCursor(page.nextCursor);
+}
+```
+
+- **Picks up where it stopped:** store the last page's `nextCursor`, and the
+  next export returns only the entries written since. It's safe to run on a
+  schedule, every minute or every night. Use the cursor for this, not
+  `since`: `since` filters on `createdAt`, which can be earlier than the time
+  an entry was finished writing.
+- **Never skips an entry:** an entry appears once the requests that were in
+  flight when it was written have finished, usually well under a second
+  later. So an export that runs right after a write may not include it yet,
+  but the next run from the stored cursor will: an export never passes over
+  an entry that was still being written.
+- **`invalid_cursor` after a stored cursor worked before:** we moved the
+  database. Export again without a cursor; entries keep their `id`, so skip
+  the ones you already have.
+- **Order:** about the order they were written. Sort by `createdAt` for the
+  exact order.
+- **Filters:** `tenantId` for one customer, `since` (a `Date`) for entries
+  from a time on, `limit` for the page size (1 to 1000, default 100).
+  `listLedger` returns one page.
+
+Every customer's balances, in `tenantId` order:
+
+```ts
+for await (const page of ledger.exportBalances()) {
+  for (const t of page.tenants) {
+    console.log(t.tenantId, t.availableCredits, t.expiringCredits, t.reservedCredits);
+  }
+}
+```
+
+Exports are reads: they don't count toward your plan's action limits. A page
+costs one of its reads a second per 100 rows of `limit`, so a page of 1,000
+costs 10.
+
 ## Move customers from another system
 
 This step is optional. For most imports, [`importCustomers`](#importcustomers)
@@ -716,15 +809,15 @@ Common codes on `StrictLedgerApiError`:
 | 400 | A request the server refuses before acting: `invalid_request` (unknown field or wrong type), `invalid_json`, `missing_idempotency_key`, or `invalid_<field>` such as `invalid_amount` |
 | 401 | `missing_api_key`, `invalid_api_key` |
 | 403 | `account_suspended`, `tenant_limit_reached` |
-| 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found` |
+| 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found`, `grant_not_found` |
 | 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending`, `charge_not_refundable` |
-| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `not_an_item_charge`, `item_not_owned`, `mode_not_available`, `not_available_in_test_mode` |
+| 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `revoke_exceeds_unspent`, `not_an_item_charge`, `item_not_owned`, `mode_not_available`, `not_available_in_test_mode` |
 | 429 | `rate_limited` (retried automatically), `hourly_limit_exceeded` (test keys and some custom plans), `monthly_quota_exceeded`, `import_limit_reached` |
 | 503 | `wallet_busy`, `service_busy` (retried automatically) |
 
 ## Retries, timeouts and idempotency
 
-- **Safe retries:** every grant, reserve, commit, release, refund and import sends an
+- **Safe retries:** every grant, reserve, commit, release, refund, revoke and import sends an
   `Idempotency-Key`. The client
   retries on network errors and 5xx responses with exponential backoff, and
   on rate limits (`rate_limited`) after the server's `Retry-After` (at most
@@ -772,8 +865,10 @@ Larger custom (Enterprise) plans are available.
   `grant` and `reserve` in the full API.
 - Finishing a charge doesn't count again, so a started charge can always
   finish.
-- Reading balances, settings and imports don't count as actions. Reads (and
-  settings changes) have a per-second limit of their own (the last column).
+- Reading balances, exports, settings, refunds, revokes and imports don't
+  count as actions. Reads (and settings changes, refunds and revokes) have a
+  per-second limit of their own (the last column). An export page counts as
+  one read per 100 rows of its `limit`.
 
 **How the limits work:** each account has a bucket of actions that holds up
 to its burst and refills at its rate. Each action takes one; with the bucket
@@ -936,6 +1031,18 @@ deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://strictledger-api.fly.dev`, the client's default.
 
+## Upgrading from 0.4
+
+0.5 adds functions and changes nothing you call:
+- `revokeGrant` takes back what is unspent of a grant (see
+  [Take back a grant](#take-back-a-grant)).
+- `listLedger` / `exportLedger` and `listBalances` / `exportBalances` export
+  the ledger and every customer's balances (see
+  [Export the ledger and balances](#export-the-ledger-and-balances)).
+- Ledger entries have a new type, `REVOKE`, and a new field, `grantEntryId`
+  (the grant a `REVOKE` took credits back from). Code that switches over
+  every `entryType` gets one more case.
+
 ## Upgrading from 0.3
 
 0.4 follows the new plans (Free, Basic, Startup and Scale, with limits a
@@ -999,7 +1106,10 @@ from any language that can send HTTPS requests.
 | `POST` | [`/v1/credits/commit`](#post-v1creditscommit) | Charge a hold with what was used |
 | `POST` | [`/v1/credits/release`](#post-v1creditsrelease) | Cancel a hold |
 | `POST` | [`/v1/credits/refund`](#post-v1creditsrefund) | Give back all or part of a committed charge |
+| `POST` | [`/v1/credits/revoke`](#post-v1creditsrevoke) | Take back what is unspent of a grant |
 | `GET` | [`/v1/tenants/{tenant_id}/wallet`](#get-v1tenantstenant_idwallet) | Balances and recent ledger entries |
+| `GET` | [`/v1/ledger`](#get-v1ledger) | Every ledger entry, a page at a time |
+| `GET` | [`/v1/tenants`](#get-v1tenants) | Every tenant's balances, a page at a time |
 | `POST` | [`/v1/import`](#post-v1import) | Move customers from another system |
 | `GET`, `PATCH` | [`/v1/settings`](#get-and-patch-v1settings) | Account settings |
 | `GET` | [`/livez`, `/healthz`](#get-livez-and-healthz) | Health checks, no key needed |
@@ -1280,6 +1390,57 @@ curl https://strictledger-api.fly.dev/v1/credits/refund \
 A refund isn't an action: it doesn't count toward the plan's limits or its
 traffic, and is limited like a read.
 
+### `POST /v1/credits/revoke`
+
+Takes back what is still unspent of a grant, for example when the payment
+that bought it is refunded. The grant is named by its `ledger_entry_id`, as
+`/v1/credits/grant` returned it (or the `id` of its `GRANT` ledger entry).
+
+```bash
+curl https://strictledger-api.fly.dev/v1/credits/revoke \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
+  -H "Idempotency-Key: revoke:re_3Q8x" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id": "cus_123", "grant_id": "0b6a4cf1-3c55-4d0e-9a51-6f4f0f7f2d3e", "reason": "payment refunded"}'
+```
+
+| Field | | |
+| --- | --- | --- |
+| `tenant_id` | required | |
+| `grant_id` | required | The grant's `ledger_entry_id` |
+| `credits` | optional | How much to take back. Default: everything of the grant that is unspent |
+| `reason`, `metadata` | optional | Stored on the `REVOKE` ledger entry |
+
+```json
+{
+  "grant_id": "0b6a4cf1-3c55-4d0e-9a51-6f4f0f7f2d3e",
+  "revoked_credits": 700,
+  "total_revoked_credits": 700,
+  "granted_credits": 1000,
+  "ledger_entry_id": "5f0c2b8e-61a4-4d7a-b0a3-2f6d0d1c9e44",
+  "available_credits": 0,
+  "reserved_credits": 0,
+  "expiring_credits": 0
+}
+```
+
+What is unspent:
+- **A grant with `expires_at`:** what is left of its own credits; nothing once
+  they have expired.
+- **A grant without:** permanent credits are pooled, so what is left of the
+  grant (less what was taken back before), up to the tenant's permanent
+  credits.
+- Credits on hold can't be taken back while they're held. What their hold
+  returns (all of it on a release, the unused part on a commit) can be.
+
+Errors:
+- 422 `revoke_exceeds_unspent`: nothing, or less than `credits`, is unspent.
+  The body has `granted_credits`, `revoked_credits` and `revocable_credits`.
+- 404 `grant_not_found`: no grant with this id for this tenant.
+- 404 `wallet_not_found`: the tenant has never been granted credits.
+
+Like a refund, a revoke isn't an action and is limited like a read.
+
 ### Charge once per item over HTTP
 
 This is what [`chargeOnce`](#charge-once-per-item) does, step by step:
@@ -1368,6 +1529,7 @@ curl https://strictledger-api.fly.dev/v1/tenants/cus_123/wallet \
       "balance_reserved_after": 8,
       "buckets": [{ "bucket_id": "170d2cc5-573b-4e96-87b9-8ef3b7658ec5", "amount": 42 }],
       "metadata": {},
+      "grant_entry_id": null,
       "created_at": "2026-11-27T14:11:42.042317Z"
     }
   ]
@@ -1385,11 +1547,90 @@ curl https://strictledger-api.fly.dev/v1/tenants/cus_123/wallet \
 - `CREDIT_EXPIRE`: expiring credits reached their date.
 - `REFUND`: credits given back for a committed charge (see
   [refund](#post-v1creditsrefund)).
+- `REVOKE`: unspent credits taken back from a grant (see
+  [revoke](#post-v1creditsrevoke)). `grant_entry_id` is the grant's id.
 
 `buckets` shows which expiring-credit grants the credits moved from or to.
 
 **Errors:** 404 `wallet_not_found` if the tenant has never been granted
 credits.
+
+### `GET /v1/ledger`
+
+Every ledger entry of the account, a page at a time, in the shape of
+`recent_ledger` above.
+
+```bash
+curl "https://strictledger-api.fly.dev/v1/ledger?limit=500" \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
+```
+
+| Query parameter | | |
+| --- | --- | --- |
+| `cursor` | optional | A page's `next_cursor`: continue after it |
+| `since` | optional | Only entries written at or after this time (RFC 3339) |
+| `tenant_id` | optional | Only this tenant's entries |
+| `limit` | optional | Entries a page, 1 to 1000. Default 100 |
+
+```json
+{
+  "entries": [ { "id": "e8b20fe8-fddf-4578-9789-d396f6b1aa4e", "entry_type": "COMMIT", "...": "..." } ],
+  "next_cursor": "7714_1798380702042317_e8b20fe8-fddf-4578-9789-d396f6b1aa4e",
+  "has_more": true
+}
+```
+
+- **Paging:** while `has_more` is `true`, ask again with `cursor` set to
+  `next_cursor`. Store the last `next_cursor` to get only new entries next
+  time. When a page is empty, `next_cursor` is the cursor you sent. Treat it
+  as opaque.
+- **Complete:** an entry appears once the requests that were in flight when it
+  was written have finished (usually well under a second). So paging by
+  cursor never skips an entry, though an export right after a write may not
+  include it yet. For incremental sync use the cursor, not `since`
+  (`created_at` can be earlier than the time an entry finished writing).
+- **After a database move:** a cursor from before it gets 400
+  `invalid_cursor`. Export again without one; entries keep their `id`.
+- **Order:** about the order written; sort by `created_at` for the exact
+  order.
+- **Filters:** `since` and `tenant_id` combine with `cursor`; keep sending
+  them on every page.
+- **Errors:** 400 `invalid_cursor`, `invalid_limit`, or `invalid_query` (an
+  unknown parameter or a bad `since`).
+
+### `GET /v1/tenants`
+
+Every tenant of the account with its balances, in `tenant_id` order, a page
+at a time.
+
+```bash
+curl "https://strictledger-api.fly.dev/v1/tenants?limit=1000" \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
+```
+
+```json
+{
+  "tenants": [
+    {
+      "tenant_id": "cus_123",
+      "available_credits": 1457,
+      "reserved_credits": 0,
+      "expiring_credits": 457,
+      "permanent_credits": 1000,
+      "next_expiry_at": "2026-12-31T23:59:59Z",
+      "updated_at": "2026-11-27T14:11:42.411360Z"
+    }
+  ],
+  "next_cursor": "6375735f313233",
+  "has_more": false
+}
+```
+
+Takes `cursor` (a page's `next_cursor`) and `limit` (1 to 1000, default 100).
+Like the wallet, it leaves out credits past their expiry date.
+
+Both exports are reads: they don't count as actions. A page costs one read
+per 100 rows of its `limit` (default 100: one read).
 
 ### `POST /v1/import`
 

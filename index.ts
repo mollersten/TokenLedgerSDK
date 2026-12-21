@@ -39,7 +39,9 @@ export type LedgerEntryType =
   /** Credits left in a bucket when it expired (or returned to it after). */
   | "CREDIT_EXPIRE"
   /** Credits given back for a committed charge (see `refund`). */
-  | "REFUND";
+  | "REFUND"
+  /** Unspent credits taken back from a grant (see `revokeGrant`). */
+  | "REVOKE";
 
 export type ReservationStatus = "PENDING" | "COMMITTED" | "RELEASED" | "EXPIRED";
 
@@ -225,6 +227,8 @@ export interface LedgerEntry {
   feature: string | null;
   /** The expiring-credit buckets the credits moved from or to. */
   buckets: { bucketId: string; amount: number }[];
+  /** For a REVOKE: the grant it took credits back from (that GRANT entry's `id`). */
+  grantEntryId: string | null;
   createdAt: string;
 }
 
@@ -252,6 +256,60 @@ export interface Wallet {
   creditBuckets: CreditBucket[];
   updatedAt: string;
   recentLedger: LedgerEntry[];
+}
+
+/** Which ledger entries `listLedger` and `exportLedger` return. */
+export interface ListLedgerParams {
+  /**
+   * Continue after the entries a page returned: its `nextCursor`. Store it
+   * to pick up only new entries next time.
+   */
+  cursor?: string;
+  /** Only entries written at or after this time. */
+  since?: Date | string;
+  /** Only this customer's entries. Default: every customer's. */
+  tenantId?: string;
+  /** Entries a page, 1 to 1000. Default 100. */
+  limit?: number;
+}
+
+export interface LedgerPage {
+  entries: LedgerEntry[];
+  /**
+   * Where the next page starts. When a page is empty this is the cursor you
+   * sent, so you can keep calling with it to get new entries as they come.
+   * `null` only when nothing was ever returned and no cursor was sent.
+   */
+  nextCursor: string | null;
+  /** More entries are ready now: ask again with `nextCursor`. */
+  hasMore: boolean;
+}
+
+/** A customer's balances, as `listBalances` returns them. */
+export interface TenantBalance {
+  tenantId: string;
+  /** Everything spendable: permanent + expiring. */
+  availableCredits: number;
+  reservedCredits: number;
+  expiringCredits: number;
+  permanentCredits: number;
+  nextExpiryAt: string | null;
+  updatedAt: string;
+}
+
+export interface ListBalancesParams {
+  /** Continue after the customers a page returned: its `nextCursor`. */
+  cursor?: string;
+  /** Customers a page, 1 to 1000. Default 100. */
+  limit?: number;
+}
+
+export interface BalancePage {
+  /** In `tenantId` order. */
+  tenants: TenantBalance[];
+  nextCursor: string | null;
+  /** More customers follow: ask again with `nextCursor`. */
+  hasMore: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +778,29 @@ export interface RefundOptions {
   signal?: AbortSignal;
 }
 
+export interface RevokeGrantOptions {
+  /** How much to take back. Default: everything of the grant that is unspent. */
+  credits?: number;
+  reason?: string;
+  metadata?: Metadata;
+  /** Makes the call safe to repeat, e.g. `revoke:${stripeRefundId}`. */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface RevokeGrantResult {
+  /** The customer's balance after it. */
+  balance: number;
+  /** Taken back by this call. */
+  revokedCredits: number;
+  /** Taken back from this grant so far, this call included. */
+  totalRevokedCredits: number;
+  /** What the grant gave. */
+  grantedCredits: number;
+  /** The REVOKE entry this call wrote. */
+  ledgerEntryId: string;
+}
+
 export interface ChargeOptions {
   /** What the charge is for, e.g. `"report"`. Default {@link DEFAULT_FEATURE}. */
   feature?: string;
@@ -942,6 +1023,47 @@ export class StrictLedgerClient {
       { idempotencyKey, signal },
     );
     return num(body.available_credits);
+  }
+
+  /**
+   * Take back what is still unspent of a grant, for example when the payment
+   * that bought the credits is refunded or disputed. `grantId` is the
+   * `ledgerEntryId` that `grant` returned (store it with the payment), or the
+   * `id` of the GRANT entry in `getWallet` or `exportLedger`.
+   *
+   * Only unspent credits come back, and never more than the grant gave in
+   * total. For credits that expire, that is what is left of the grant's own
+   * credits (nothing once they have expired). For credits that never expire,
+   * which are pooled, it is what is left of the grant, up to the customer's
+   * permanent credits. Credits held by a pending charge become revocable once
+   * it finishes. Returns the new balance and how much was taken back.
+   *
+   * @example
+   * const { ledgerEntryId } = await ledger.grant({ tenantId: "cus_123", amount: 1000 });
+   * // ... the payment is refunded later:
+   * await ledger.revokeGrant("cus_123", ledgerEntryId, { reason: "payment refunded" });
+   * @throws StrictLedgerApiError `revoke_exceeds_unspent` (422) when nothing,
+   *   or less than `credits`, is unspent (see `error.body.revocable_credits`);
+   *   `grant_not_found` (404) for an id that is not this customer's grant;
+   *   `wallet_not_found` (404) for a customer never given credits.
+   */
+  async revokeGrant(tenantId: string, grantId: string, options: RevokeGrantOptions = {}): Promise<RevokeGrantResult> {
+    const { credits, reason, metadata, idempotencyKey, signal } = options;
+    if (credits !== undefined && (!Number.isSafeInteger(credits) || credits <= 0)) {
+      throw new TypeError(`revokeGrant: credits must be a positive whole number, got ${String(credits)}`);
+    }
+    const { body } = await this.#post(
+      "/v1/credits/revoke",
+      { tenant_id: tenantId, grant_id: grantId, credits, reason, metadata },
+      { idempotencyKey, signal },
+    );
+    return {
+      balance: num(body.available_credits),
+      revokedCredits: num(body.revoked_credits),
+      totalRevokedCredits: num(body.total_revoked_credits),
+      grantedCredits: num(body.granted_credits),
+      ledgerEntryId: str(body.ledger_entry_id),
+    };
   }
 
   /**
@@ -1194,6 +1316,84 @@ export class StrictLedgerClient {
       updatedAt: str(body.updated_at),
       recentLedger: ledger.filter(isRecord).map(toLedgerEntry),
     };
+  }
+
+  /**
+   * One page of the account's ledger: every customer's entries, or one
+   * customer's with `tenantId`. Use `exportLedger` to get every page.
+   *
+   * Entries come in about the order they were written; sort by `createdAt`
+   * for the exact order. An entry shows up once the requests that were in
+   * flight when it was written have finished (usually well under a second),
+   * so paging by cursor never skips one. For incremental sync, use the
+   * cursor, not `since`. A page costs one of the plan's reads per 100 rows
+   * of `limit`.
+   *
+   * @throws StrictLedgerApiError `invalid_cursor` (400) for a cursor from
+   *   before a database move: export again without one.
+   */
+  async listLedger(params: ListLedgerParams = {}, options: Pick<RequestOptions, "signal"> = {}): Promise<LedgerPage> {
+    const query = queryString({
+      cursor: params.cursor,
+      since: toIso(params.since),
+      tenant_id: params.tenantId,
+      limit: params.limit,
+    });
+    const { body } = await this.#request("GET", `/v1/ledger${query}`, undefined, undefined, options.signal, []);
+    return {
+      entries: (Array.isArray(body.entries) ? body.entries : []).filter(isRecord).map(toLedgerEntry),
+      nextCursor: typeof body.next_cursor === "string" ? body.next_cursor : null,
+      hasMore: body.has_more === true,
+    };
+  }
+
+  /**
+   * Every page of the ledger from `cursor` (or `since`, or the start), until
+   * there are no more for now. Store the last page's `nextCursor` to continue
+   * from there next time; the last page can be empty.
+   *
+   * @example
+   * let cursor = await loadCursor(); // undefined the first time
+   * for await (const page of ledger.exportLedger({ cursor })) {
+   *   await saveEntries(page.entries);
+   *   if (page.nextCursor) await saveCursor(page.nextCursor);
+   * }
+   */
+  async *exportLedger(params: ListLedgerParams = {}, options: Pick<RequestOptions, "signal"> = {}): AsyncGenerator<LedgerPage> {
+    let page = await this.listLedger(params, options);
+    yield page;
+    while (page.hasMore && page.nextCursor !== null) {
+      page = await this.listLedger({ ...params, cursor: page.nextCursor }, options);
+      yield page;
+    }
+  }
+
+  /** One page of the account's customers and their balances, in `tenantId` order. */
+  async listBalances(params: ListBalancesParams = {}, options: Pick<RequestOptions, "signal"> = {}): Promise<BalancePage> {
+    const query = queryString({ cursor: params.cursor, limit: params.limit });
+    const { body } = await this.#request("GET", `/v1/tenants${query}`, undefined, undefined, options.signal, []);
+    return {
+      tenants: (Array.isArray(body.tenants) ? body.tenants : []).filter(isRecord).map(toTenantBalance),
+      nextCursor: typeof body.next_cursor === "string" ? body.next_cursor : null,
+      hasMore: body.has_more === true,
+    };
+  }
+
+  /**
+   * Every customer and their balances, a page at a time.
+   *
+   * @example
+   * for await (const page of ledger.exportBalances()) {
+   *   for (const t of page.tenants) console.log(t.tenantId, t.availableCredits);
+   * }
+   */
+  async *exportBalances(params: ListBalancesParams = {}, options: Pick<RequestOptions, "signal"> = {}): AsyncGenerator<BalancePage> {
+    let page = await this.listBalances(params, options);
+    yield page;
+    while (page.hasMore && page.nextCursor !== null) {
+      page = await this.listBalances({ ...params, cursor: page.nextCursor }, options);
+      yield page;
+    }
   }
 
   /**
@@ -1798,6 +1998,16 @@ function toIso(value: Date | string | undefined): string | undefined {
   return value instanceof Date ? value.toISOString() : value;
 }
 
+/** `?a=1&b=2` from the parameters that are set, or `""`. */
+function queryString(params: Record<string, string | number | undefined>): string {
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(name, String(value));
+  }
+  const text = query.toString();
+  return text === "" ? "" : `?${text}`;
+}
+
 /** Pack import entries into requests of at most 100 tenants and 5 000 purchases. */
 function batches(entries: Json[]): Json[][] {
   const out: Json[][] = [];
@@ -1879,7 +2089,20 @@ function toLedgerEntry(raw: Json): LedgerEntry {
     buckets: (Array.isArray(raw.buckets) ? raw.buckets : [])
       .filter(isRecord)
       .map((b) => ({ bucketId: str(b.bucket_id), amount: num(b.amount) })),
+    grantEntryId: typeof raw.grant_entry_id === "string" ? raw.grant_entry_id : null,
     createdAt: str(raw.created_at),
+  };
+}
+
+function toTenantBalance(raw: Json): TenantBalance {
+  return {
+    tenantId: str(raw.tenant_id),
+    availableCredits: num(raw.available_credits),
+    reservedCredits: num(raw.reserved_credits),
+    expiringCredits: num(raw.expiring_credits),
+    permanentCredits: num(raw.permanent_credits),
+    nextExpiryAt: typeof raw.next_expiry_at === "string" ? raw.next_expiry_at : null,
+    updatedAt: str(raw.updated_at),
   };
 }
 

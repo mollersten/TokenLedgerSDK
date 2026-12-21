@@ -225,7 +225,9 @@ else. The code samples below follow the rules; copy their shape.
       (429 above the plan's rate). It's the owner's choice: only call it if
       the user asks, and never with a test key (it's refused there).
 12. **Only import when asked.** Use `importCustomers` only when the user is
-    moving customers from another billing system.
+    moving customers from another billing system. Likewise, use
+    `revokeGrant` and the exports (see "Beyond the seven functions") only
+    when the user asks for what they do.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
     rules apply. See the HTTP API section of the README.
 
@@ -235,7 +237,7 @@ else. The code samples below follow the rules; copy their shape.
 npm install strictledger-sdk
 ```
 
-Use version 0.4 or later, which has the seven functions below and the plan notices described here. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
+Use version 0.5 or later, which has the seven functions below, the plan notices described here, and `revokeGrant` and the exports. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
@@ -408,10 +410,76 @@ order.
 | Call | Actions |
 | --- | --- |
 | `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
-| `getBalance`, `refund`, `importCustomers` | 0 |
+| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances` | 0 |
 
 Finishing a charge never counts again, and it's let through even at the
 plan's limit, so a charge that has started completes.
+
+## Beyond the seven functions
+
+Use these only when the user asks for what they do (rule 12). They're in
+the full API, so they call the customer id `tenantId`.
+
+- **Take back credits whose payment was refunded:**
+  `revokeGrant(customerId, grantId, { credits?, reason?, idempotencyKey? })`.
+  `grantId` is the `ledgerEntryId` that `ledger.grant({ tenantId, amount })`
+  returns, so a top-up that may be refunded later is given with `grant`
+  (not `addCredits`, which returns only the balance), and the app stores
+  `ledgerEntryId` with the payment.
+  - It takes back only unspent credits, never more than the grant gave in
+    total. Without `credits`, everything of the grant that is unspent.
+  - **Returns** `{ balance, revokedCredits, totalRevokedCredits, grantedCredits, ledgerEntryId }`.
+  - **Throws** `StrictLedgerApiError`: `revoke_exceeds_unspent` (422) when
+    nothing (or less than asked) is unspent: the customer already spent
+    it, which is the app's business decision, not a bug. `grant_not_found`
+    (404) for another customer's grant id.
+  - Pass `idempotencyKey: revoke:${refundId}` from the payment provider's
+    refund id, and trigger it only from the provider's verified refund or
+    dispute webhook or an admin action (as rule 6).
+
+  ```ts
+  // On a top-up: keep the grant id with the payment.
+  const { ledgerEntryId } = await ledger.grant(
+    { tenantId: userId, amount: credits, reason: "top-up" },
+    { idempotencyKey: paymentId },
+  );
+  await db.payments.update(paymentId, { grantId: ledgerEntryId });
+
+  // On the provider's verified refund webhook:
+  const payment = await db.payments.get(paymentId);
+  try {
+    await ledger.revokeGrant(payment.userId, payment.grantId, {
+      reason: "payment refunded",
+      idempotencyKey: `revoke:${refundId}`,
+    });
+  } catch (error) {
+    // Already spent: nothing to take back. Decide with the user what then.
+    if (!(error instanceof StrictLedgerApiError && error.code === "revoke_exceeds_unspent")) throw error;
+  }
+  ```
+
+- **Export the ledger** (for accounting, a data warehouse, or the app's own
+  reports): `exportLedger({ cursor?, since?, tenantId?, limit? })` yields
+  pages of `{ entries, nextCursor, hasMore }`. Store the last `nextCursor`
+  and pass it as `cursor` next time to get only new entries (use the
+  cursor for this, not `since`); it never skips one, though an entry written
+  a moment ago may only come on the next run. Entries come in about the
+  order written: sort by `createdAt` for the exact order. If a stored cursor
+  gets `invalid_cursor`, export again without it and skip entry ids already
+  stored.
+
+  ```ts
+  let cursor = (await db.settings.get("ledgerCursor")) ?? undefined;
+  for await (const page of ledger.exportLedger({ cursor })) {
+    await db.ledgerEntries.insertMany(page.entries); // ignore ids already stored
+    if (page.nextCursor) await db.settings.set("ledgerCursor", page.nextCursor);
+  }
+  ```
+
+- **Export every customer's balances:** `exportBalances()` yields pages of
+  `{ tenants, nextCursor, hasMore }`, each tenant with `tenantId`,
+  `availableCredits`, `reservedCredits`, `expiringCredits`,
+  `permanentCredits` and `nextExpiryAt`.
 
 Because an owned item still costs an action, don't call `chargeOnce` to
 render pages or lists. Call it when the user asks for the item, and show
@@ -698,6 +766,8 @@ export async function balanceOf(userId: string): Promise<Response> {
     whose item is no longer owned through it;
   - `charge_not_refundable` (409): `refund` named a charge that never
     completed;
+  - `revoke_exceeds_unspent` (422): `revokeGrant` asked for more than is
+    unspent of that grant (the customer spent it);
   - `reservation_not_found` (404): the charge id isn't one of this
     customer's charges;
   - `import_in_progress` (409): two imports are already running for the

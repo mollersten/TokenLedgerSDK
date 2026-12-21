@@ -1,8 +1,15 @@
 {
   "name": "strictledger-sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Zero-dependency TypeScript client for the StrictLedger credit ledger API",
-  "keywords": ["strictledger", "credits", "usage-based-billing", "metering", "ledger", "entitlements"],
+  "keywords": [
+    "strictledger",
+    "credits",
+    "usage-based-billing",
+    "metering",
+    "ledger",
+    "entitlements"
+  ],
   "license": "MIT",
   "homepage": "https://github.com/mollersten/TokenLedgerSDK#readme",
   "repository": {
@@ -21,7 +28,10 @@
       "default": "./dist/index.js"
     }
   },
-  "files": ["dist", "llms.txt"],
+  "files": [
+    "dist",
+    "llms.txt"
+  ],
   "sideEffects": false,
   "scripts": {
     "build": "tsc -p tsconfig.json",
