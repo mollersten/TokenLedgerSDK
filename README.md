@@ -10,8 +10,9 @@ process crashes.
 - Runs on Node 20+, Deno and Bun.
 - **Server-side only.** The API key is a secret: never ship it to a browser or
   a mobile app.
-- Safe to retry. Every charge carries an idempotency key, so a retried request
-  can never charge a customer twice.
+- Safe to retry. The client's own retries never charge a customer twice. For
+  an event that can reach your code twice, such as a webhook or a double
+  click, pass its id as the `idempotencyKey`.
 - Refunds: give back all or part of any charge, never more than it took.
 - Test mode: a test key (`sl_test_…`) reaches separate test customers, never
   billed, so development and CI never touch real balances.
@@ -50,6 +51,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.6](#upgrading-from-06)
 - [Upgrading from 0.5](#upgrading-from-05)
 - [Upgrading from 0.4](#upgrading-from-04)
 - [Upgrading from 0.3](#upgrading-from-03)
@@ -175,7 +177,9 @@ charged.
 - `feature`: what the charge is for, such as `"report"`. It's shown in the
   customer's ledger.
 - `idempotencyKey`: a name for this charge, such as an order id. Calling again
-  with the same key charges nothing more.
+  with the same key charges nothing more. If the first call charged nothing
+  (too few credits, or a crash halfway), calling again with the same key
+  tries again.
 - `metadata`: stored on the ledger entry.
 
 ### `getBalance`
@@ -223,7 +227,12 @@ const report = await ledger.meter("cus_123", 50, async (use) => {
 - `ttlSeconds`: how long the work may take; the default is 60. If it takes
   longer, nothing is charged and `meter` throws, so set this above your
   slowest run.
-- `feature`, `metadata`, `idempotencyKey`.
+- `feature`, `metadata`.
+- `idempotencyKey`: usually best left out. The same key charges once, but
+  `work` runs on every call. A repeat after a successful charge runs it again
+  and charges nothing more (or throws `idempotency_key_mismatch` if it
+  reports another cost). For work that must run only once, use
+  [`chargeOnce`](#chargeonce) or check your own records first.
 
 ### `chargeOnce`
 
@@ -1039,9 +1048,12 @@ Common codes on `StrictLedgerApiError`:
   await ledger.addCredits("cus_123", 500, { idempotencyKey: `invoice:${invoiceId}` });
   ```
 
-  A key replays the first answer it got, including refusals: a `reserve` that
-  was refused with that key is still refused after a top-up. Use a new key for
-  a new attempt. Keys are remembered for 7 days, longer than payment
+  A key replays the first answer it got, except a hold or charge refused for
+  too few credits: that changed nothing, so the same call goes through after
+  a top-up. If the hold behind a `charge`, `meter` or `withCreditHold` ended
+  without charging, calling again with the same key makes a new one. A plain
+  `reserve` answers with the ended hold unless you pass
+  `retryEndedHold: true`. Keys are remembered for 7 days, longer than payment
   providers retry a webhook (Stripe: up to 3 days). After that, a repeated
   key acts again, but the ledger still shows what the first call wrote:
   `listLedger({ idempotencyKey })` finds it at any time.
@@ -1241,6 +1253,20 @@ deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://strictledger-api.fly.dev`, the client's default.
 
+## Upgrading from 0.6
+
+0.7 makes a failed charge retryable under the same `idempotencyKey`. No code
+needs to change:
+- **Too few credits:** a `charge`, `meter`, `withCreditHold` or `reserve` that
+  was refused goes through after a top-up, with the same key. The server does this, so it
+  works with older versions too. If you relied on a refused key staying
+  refused, check your own records instead.
+- **A hold that ended before its commit** (a crash, or work that threw):
+  `charge`, `meter` and `withCreditHold` make a new hold when called again
+  with the same key. Before, they failed with `reservation_not_pending` for 7
+  days. `reserve` has this as an option, `retryEndedHold`.
+- `hold.signal` no longer aborts at once on holds longer than 24.8 days.
+
 ## Upgrading from 0.5
 
 0.6 adds options and changes nothing you call:
@@ -1351,9 +1377,16 @@ charge twice:
   `GET /v1/ledger?idempotency_key=...` finds them after the 7 days too.
   Keys are kept for good, so don't put personal data, such as an email
   address, in one.
-- **New action:** use a new key. A key answers with its first response, even
-  a refusal. A reserve refused with 402 stays refused under that key after a
-  top-up.
+- **New action:** use a new key.
+- **A reserve refused for too few credits (402) isn't stored:** nothing was
+  written, so the same request with the same key goes through after a top-up.
+  A commit refused with 402 is stored: to commit again, after a top-up or
+  with a lower amount, use a new key.
+- **A hold that ended unpaid:** a repeated reserve answers with its first
+  hold, even one that was released or expired since, and committing that
+  gives 409 `reservation_not_pending`. To retry a charge under the same key,
+  such as an order id, send `"retry_ended_hold": true` with the reserve (see
+  [below](#post-v1creditsreserve)).
 - **Conflicts:**
   - the same key with a different body gives 422 `idempotency_key_mismatch`;
   - the same key on another endpoint gives 422 `idempotency_key_reused`;
@@ -1427,7 +1460,7 @@ curl https://strictledger-api.fly.dev/v1/credits/grant \
 | --- | --- | --- |
 | `tenant_id` | required | Your id for the customer |
 | `amount` | required | Credits to add, at least 1 |
-| `expires_at` | optional | Must be in the future. Without it, the credits never expire. |
+| `expires_at` | optional | Must be in the future and before the year 10000 (UTC). Without it, the credits never expire. |
 | `reason` | optional | Shown on the ledger entry and the credit bucket |
 | `metadata` | optional | Stored on the ledger entry |
 
@@ -1450,7 +1483,8 @@ curl https://strictledger-api.fly.dev/v1/credits/grant \
 **Errors:**
 - 403 `tenant_limit_reached`: a new tenant would go over your plan's tenant
   limit.
-- 422 `invalid_expires_at`: the expiry isn't in the future.
+- 422 `invalid_expires_at`: the expiry isn't in the future, or is past the
+  year 9999.
 - 422 `balance_overflow`: the balance would exceed the maximum.
 
 ### `POST /v1/credits/reserve`
@@ -1474,6 +1508,7 @@ curl https://strictledger-api.fly.dev/v1/credits/reserve \
 | `ttl_seconds` | optional | How long the hold lives: 1–2,592,000 (30 days), default 60 |
 | `item_key` | optional | Charge this item only once. See [below](#charge-once-per-item-over-http). |
 | `metadata` | optional | Stored with the hold |
+| `retry_ended_hold` | optional | `true`: if this `Idempotency-Key` already made a hold that was released or expired without charging, make a new one. A hold that is pending or committed is still answered as before, so nothing is charged twice. Default `false`. It isn't part of the body a repeated key is compared with. |
 
 Allowed (200):
 

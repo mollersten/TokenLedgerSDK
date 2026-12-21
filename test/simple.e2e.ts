@@ -99,6 +99,47 @@ await check("charge with an idempotencyKey charges once, even from a new client"
   assert.equal(await ledger.getBalance(c), 13);
 });
 
+await check("an order refused for too few credits can be charged after a top-up, under the same key", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 4);
+  const pay = () => ledger.charge(c, 10, { feature: "order", idempotencyKey: `order:${c}` });
+  await assert.rejects(pay(), (e: unknown) => e instanceof InsufficientCreditsError && e.availableCredits === 4);
+  await ledger.addCredits(c, 20);
+  const paid = await pay();
+  assert.equal(paid.balance, 14);
+  assert.deepEqual(await pay(), paid);
+  assert.equal(await ledger.getBalance(c), 14);
+});
+
+await check("a charge whose hold ended before its commit can be retried under the same key", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 10);
+  const key = `order:${c}`;
+  // What a process that died after the reserve leaves behind.
+  const dead = await ledger.reserve({ tenantId: c, estimateCredits: 10 }, { idempotencyKey: `${key}:reserve` });
+  assert.ok(dead.allowed);
+  await ledger.release({ tenantId: c, reservationId: dead.reservationId });
+  const paid = await ledger.charge(c, 10, { idempotencyKey: key });
+  assert.notEqual(paid.chargeId, dead.reservationId);
+  assert.deepEqual(await ledger.charge(c, 10, { idempotencyKey: key }), paid);
+  assert.equal(await ledger.getBalance(c), 0);
+});
+
+await check("a plain reserve keeps answering with a hold that was released, unless asked not to", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 10);
+  const params = { tenantId: c, feature: "order", estimateCredits: 10 };
+  const options = { idempotencyKey: `review:${c}` };
+  const held = await ledger.reserve(params, options);
+  assert.ok(held.allowed);
+  await ledger.release({ tenantId: c, reservationId: held.reservationId, reason: "declined" });
+  assert.deepEqual(await ledger.reserve(params, options), held); // a redelivered order webhook
+  assert.equal(await ledger.getBalance(c), 10, "a declined order's credits aren't held again");
+  const fresh = await ledger.reserve({ ...params, retryEndedHold: true }, options);
+  assert.ok(fresh.allowed && fresh.reservationId !== held.reservationId);
+  assert.equal(await ledger.getBalance(c), 0);
+});
+
 // --- refund ------------------------------------------------------------------
 
 await check("refund gives back all or part of a charge, never more", async () => {
@@ -236,6 +277,48 @@ await check("meter takes usage above maxCredits from the balance", async () => {
   await ledger.addCredits(c, 100);
   await ledger.meter(c, 5, (use) => use(8));
   assert.equal(await ledger.getBalance(c), 92);
+});
+
+await check("meter with a key can run again after its work failed, and charges once", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 50);
+  let runs = 0;
+  const run = (fail: boolean) =>
+    ledger.meter(c, 20, (use) => {
+      runs++;
+      if (fail) throw new Error("upstream down");
+      use(12);
+      return "done";
+    }, { idempotencyKey: `job:${c}` });
+  await assert.rejects(run(true), /upstream down/);
+  assert.equal(await ledger.getBalance(c), 50);
+  assert.equal(await run(false), "done");
+  assert.equal(await ledger.getBalance(c), 38);
+  assert.equal(await run(false), "done"); // runs the work, charges nothing more
+  assert.equal(await ledger.getBalance(c), 38);
+  assert.equal(runs, 3);
+});
+
+await check("work that cost more than the customer had can be repeated under its key", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 10);
+  const run = () => ledger.withCreditHold({ tenantId: c, estimateCredits: 10, idempotencyKey: `capped:${c}` }, () => 15);
+  const first = await run();
+  assert.equal(first.uncoveredCredits, 5);
+  const again = await run();
+  assert.equal(again.uncoveredCredits, 5);
+  assert.deepEqual(again.commit, first.commit);
+  assert.equal(await ledger.getBalance(c), 0);
+});
+
+await check("a 30-day hold's signal isn't aborted at once", async () => {
+  const c = customer();
+  await ledger.addCredits(c, 5);
+  await ledger.withCreditHold({ tenantId: c, estimateCredits: 5, ttlSeconds: 30 * 86_400 }, async (hold) => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(hold.signal.aborted, false);
+    return 5;
+  });
 });
 
 // --- chargeOnce(tenantId, itemKey, credits, produce) ---------------------------

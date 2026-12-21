@@ -98,10 +98,11 @@ export interface StrictLedgerClientOptions {
 export interface RequestOptions {
   /**
    * Supply your own key to make a call idempotent across process restarts.
-   * A key replays the first answer it got, including refusals: a reserve
-   * that got `insufficient_credits` answers the same with that key even
-   * after a top-up. Use a new key for a new attempt. Keys are remembered for
-   * 7 days; `chargeOnce` doesn't rely on them (an owned item stays owned).
+   * A key replays the first answer it got, except a `reserve` refused for
+   * too few credits: that wrote nothing, so the same call goes through after
+   * a top-up.
+   * Keys are remembered for 7 days; `chargeOnce` doesn't rely on them (an
+   * owned item stays owned).
    */
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -133,6 +134,16 @@ export interface ReserveParams {
    */
   ttlSeconds?: number;
   metadata?: Metadata;
+  /**
+   * With your own `idempotencyKey`: if the hold that key made was released or
+   * expired without charging, make a new one instead of answering with the
+   * ended one. A hold that is pending or was charged is still returned as it
+   * is, so nothing is charged twice. Default false for `reserve`: a repeated
+   * request (a redelivered webhook, say) then never holds credits again for
+   * something you released. `charge`, `meter` and `withCreditHold` turn it on
+   * when you give them a key.
+   */
+  retryEndedHold?: boolean;
 }
 
 export interface CommitParams {
@@ -333,8 +344,15 @@ export interface BalancePage {
 // withCreditHold
 // ---------------------------------------------------------------------------
 
-export interface CreditHoldOptions extends ReserveParams {
-  /** Base idempotency key; `:reserve` is appended for the reservation call. */
+export interface CreditHoldOptions extends Omit<ReserveParams, "retryEndedHold"> {
+  /**
+   * Base idempotency key; `:reserve` is appended for the reservation call.
+   * The same key charges once, and after an attempt that charged nothing it
+   * can be used again. It doesn't stop the callback from running again: a
+   * repeat after a successful charge runs it, charges nothing more, and
+   * throws `idempotency_key_mismatch` if it reports another cost. To run the
+   * work only once, use `chargeOnce` or check your own records first.
+   */
   idempotencyKey?: string;
   /** Reason recorded when the hold is released because the callback threw. */
   releaseReason?: string;
@@ -822,7 +840,11 @@ export interface ChargeOptions {
   /** What the charge is for, e.g. `"report"`. Default {@link DEFAULT_FEATURE}. */
   feature?: string;
   metadata?: Metadata;
-  /** Makes the call safe to repeat, e.g. an order id: the same key charges once. */
+  /**
+   * Makes the call safe to repeat, e.g. an order id: the same key charges
+   * once. After an attempt that charged nothing (too few credits, a crash
+   * halfway) the same key can be used to try again.
+   */
   idempotencyKey?: string;
 }
 
@@ -835,6 +857,10 @@ export interface MeterOptions {
    */
   ttlSeconds?: number;
   metadata?: Metadata;
+  /**
+   * The same key charges once, but `work` runs on every call: see
+   * `CreditHoldOptions.idempotencyKey`. Usually best left out.
+   */
   idempotencyKey?: string;
 }
 
@@ -867,7 +893,7 @@ export interface ImportCustomersOptions {
   /**
    * Leave it out: the default is the same on every run, so running an import
    * again only adds what's new. Set your own only to import different data
-   * for customers imported in the last 24 hours.
+   * for customers imported in the last 7 days.
    */
   importId?: string;
   onProgress?: (progress: { tenantsDone: number; tenantsTotal: number }) => void;
@@ -995,7 +1021,7 @@ export class StrictLedgerClient {
     }
     const { feature, metadata, idempotencyKey } = options;
     const hold = await this.reserve(
-      { tenantId, feature, estimateCredits: credits },
+      { tenantId, feature, estimateCredits: credits, retryEndedHold: idempotencyKey === undefined ? undefined : true },
       { idempotencyKey: idempotencyKey === undefined ? undefined : `${idempotencyKey}:reserve` },
     );
     if (!hold.allowed) throw insufficientCredits(hold);
@@ -1240,6 +1266,8 @@ export class StrictLedgerClient {
         estimate_credits: params.estimateCredits,
         ttl_seconds: params.ttlSeconds,
         metadata: params.metadata ?? {},
+        // Only when on, so a server that predates it still takes the rest.
+        retry_ended_hold: params.retryEndedHold || undefined,
       },
       options,
       [402],
@@ -1433,9 +1461,12 @@ export class StrictLedgerClient {
     callback: (hold: CreditHold) => Promise<HoldOutcome<T>> | HoldOutcome<T>,
   ): Promise<CreditHoldResult<T>> {
     const { idempotencyKey, releaseReason, ...reserveParams } = options;
-    const reservation = await this.reserve(reserveParams, {
-      idempotencyKey: idempotencyKey ? `${idempotencyKey}:reserve` : undefined,
-    });
+    const reservation = await this.reserve(
+      // The callback runs before the commit, so it must not start on a hold
+      // that an earlier attempt under this key released or let expire.
+      { ...reserveParams, retryEndedHold: idempotencyKey ? true : undefined },
+      { idempotencyKey: idempotencyKey ? `${idempotencyKey}:reserve` : undefined },
+    );
     if (!reservation.allowed) throw insufficientCredits(reservation);
 
     const { reservationId } = reservation;
@@ -2074,15 +2105,23 @@ function mergeImportResult(results: Map<string, ImportTenantResult>, raw: Json):
   results.set(tenantId, merged);
 }
 
+/** The longest delay `setTimeout` takes: about 24.8 days. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
 /** An AbortSignal that fires when a hold's TTL elapses. */
 function holdExpiry(reservationId: string, expiresAt: Date): { signal: AbortSignal; clear: () => void } {
   const expiry = new AbortController();
   // Not unref'd on purpose: it only lives while the callback runs, and a
   // callback that is just waiting on the signal must still see the abort.
-  const timer = setTimeout(
-    () => expiry.abort(new Error(`credit hold ${reservationId} expired`)),
-    Math.max(0, expiresAt.getTime() - Date.now()),
-  );
+  let timer: ReturnType<typeof setTimeout>;
+  const wait = (): void => {
+    const left = Math.max(0, expiresAt.getTime() - Date.now());
+    // A longer timeout than this fires at once, and a hold can last 30 days.
+    timer = left > MAX_TIMEOUT_MS
+      ? setTimeout(wait, MAX_TIMEOUT_MS)
+      : setTimeout(() => expiry.abort(new Error(`credit hold ${reservationId} expired`)), left);
+  };
+  wait();
   return { signal: expiry.signal, clear: () => clearTimeout(timer) };
 }
 

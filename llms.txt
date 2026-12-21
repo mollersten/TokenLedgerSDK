@@ -83,6 +83,10 @@ else. The code samples below follow the rules; copy their shape.
      two separate calls. So decide which customer a payment belongs to in the
      app, for example from metadata the app itself set when it created the
      checkout, and always credit that customer.
+   - **A call that charged nothing can be repeated with the same key.** After
+     `InsufficientCreditsError` and a top-up, or a crash halfway, `charge`
+     with the same order id tries again. So never make up a new key for a
+     retry of the same order: that could charge it twice.
    - **A repeat with the same key answers with the first call's result,** so a
      repeated `addCredits` returns the balance from that time, not the current
      one. That holds for repeats at the same moment too (duplicate webhooks
@@ -124,8 +128,9 @@ else. The code samples below follow the rules; copy their shape.
      is charged, and the held credits come back by themselves after
      `ttlSeconds`. Until then the customer can't spend them, which is a
      second reason not to set `ttlSeconds` far higher than needed.
-   - **Orders and retries:** don't pass `meter` an `idempotencyKey`. A
-     `meter` that failed usually charged nothing, so it can just run again.
+   - **Orders and retries:** don't pass `meter` an `idempotencyKey`: it would
+     charge once, but run `work` again on every call. A `meter` that failed
+     usually charged nothing, so it can just run again.
      For work that belongs to an order, move the order to `in_progress`
      before `meter` with one atomic update that only succeeds for the
      signed-in user's own order (rule 4) and only from `pending` or
@@ -237,7 +242,7 @@ else. The code samples below follow the rules; copy their shape.
 npm install strictledger-sdk
 ```
 
-Use version 0.6 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports and the lookup by key. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
+Use version 0.7 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports, the lookup by key and charges that can be retried under the same key. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
@@ -596,7 +601,8 @@ export async function paymentWebhook(rawBody: string, signature: string): Promis
 
 // A fixed price at checkout, once per order even if the request is retried:
 // the app's own record guards it, and the key covers a crash or a double
-// click in between (rule 6). `charge` returns the new balance and the charge
+// click in between (rule 6). If the customer has too few credits, they can
+// top up and pay the same order again, with the same key. `charge` returns the new balance and the charge
 // id: keep the id with the order, to refund it later.
 export async function checkout(userId: string, orderId: string): Promise<Response> {
   // The order must be this user's (rule 4): `userId` is from the session.
