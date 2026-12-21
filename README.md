@@ -42,6 +42,7 @@ process crashes.
 - [Check a balance](#check-a-balance)
 - [Take back a grant](#take-back-a-grant)
 - [Export the ledger and balances](#export-the-ledger-and-balances)
+- [Reconcile with Stripe](#reconcile-with-stripe)
 - [Move customers from another system](#move-customers-from-another-system)
 - [Account settings](#account-settings)
 - [Errors](#errors)
@@ -49,6 +50,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.5](#upgrading-from-05)
 - [Upgrading from 0.4](#upgrading-from-04)
 - [Upgrading from 0.3](#upgrading-from-03)
 - [Upgrading from 0.2](#upgrading-from-02)
@@ -523,6 +525,49 @@ When the balance is too low, `reserve` resolves with `{ allowed: false }`
 instead of throwing. `commit` throws `InsufficientCreditsError` if the work used
 more than the hold and the balance can't cover the difference.
 
+### Hold credits until a review
+
+When paying shouldn't unlock something by itself, such as data that needs
+a review before delivery, hold the credits when the order comes in and
+settle the hold when the review is done, from any process. A hold can last
+up to 30 days:
+
+```ts
+const hold = await ledger.reserve(
+  {
+    tenantId: "cus_123",
+    feature: "dataset_delivery",
+    estimateCredits: 500,
+    ttlSeconds: 14 * 86_400, // two weeks to review
+  },
+  { idempotencyKey: `order:${orderId}` },
+);
+if (!hold.allowed) throw new Error("not enough credits");
+await saveOrder(orderId, { reservationId: hold.reservationId });
+
+// Approved and delivered:
+await ledger.commit(
+  { tenantId: "cus_123", reservationId, actualCreditsUsed: 500 },
+  { idempotencyKey: `approve:${orderId}` },
+);
+// Or turned down:
+await ledger.release(
+  { tenantId: "cus_123", reservationId, reason: "review_declined" },
+  { idempotencyKey: `decline:${orderId}` },
+);
+```
+
+- **Can't be spent twice:** held credits show as `reservedCredits` and
+  can't pay for anything else while the order waits.
+- **Nobody decided in time:** the hold is returned when `ttlSeconds` (1 to
+  2,592,000) runs out, and nothing is charged. Set it above your longest
+  review. A commit after that is refused.
+- **Expiring credits in the hold:** a commit charges them even if they
+  passed their expiry while held. A release returns them, and any that
+  have expired by then expire right away.
+- **Retries:** a repeated key replays for 7 days. Commits and releases
+  can't settle a hold twice, whatever the key.
+
 ## Charge once per item
 
 Some things should be paid for once. Say a customer pays to look up someone's
@@ -663,8 +708,24 @@ for await (const page of ledger.exportLedger({ cursor })) {
 - **Order:** about the order they were written. Sort by `createdAt` for the
   exact order.
 - **Filters:** `tenantId` for one customer, `since` (a `Date`) for entries
-  from a time on, `limit` for the page size (1 to 1000, default 100).
-  `listLedger` returns one page.
+  from a time on, `idempotencyKey` for what one call wrote (see below),
+  `limit` for the page size (1 to 1000, default 100). `listLedger` returns
+  one page.
+- **Find a call by its key:** every entry keeps the idempotency key of the
+  call that wrote it (`idempotencyKey`), for as long as the ledger is kept.
+  A key replays for 7 days, but the lookup has no limit, so the grant for
+  a payment can be found from its key a year later:
+
+  ```ts
+  const { entries } = await ledger.listLedger({ tenantId: "cus_123", idempotencyKey: "pi_3PqR8s" });
+  const grant = entries.find((e) => e.entryType === "GRANT");
+  ```
+
+  Keys are per customer, so without `tenantId` you get every customer's
+  entries with that key. Keys are kept for good with the ledger, so don't
+  put personal data, such as an email address, in one. Entries the clock wrote (`EXPIRE`,
+  `CREDIT_EXPIRE`) have no key, and neither do entries written before keys
+  were kept (December 2026).
 
 Every customer's balances, in `tenantId` order:
 
@@ -679,6 +740,153 @@ for await (const page of ledger.exportBalances()) {
 Exports are reads: they don't count toward your plan's action limits. A page
 costs one of its reads a second per 100 rows of `limit`, so a page of 1,000
 costs 10.
+
+## Reconcile with Stripe
+
+Three pieces keep your credits in step with Stripe: grant when a payment
+succeeds, take back when it's refunded, and check every night that nothing
+was missed. They rest on one rule: **key each top-up on its Stripe
+PaymentIntent id** (`pi_…`). Both the payment and its refunds carry that
+id, and the ledger keeps it for good, so you never need to store a grant
+id. The examples use one-off payments through Checkout (`mode: "payment"`),
+with your customer id in `client_reference_id`. Mark each top-up, and its
+PaymentIntent, when you create the session, so the handlers can tell top-ups
+from your other payments: `metadata: { top_up: "1" }` and
+`payment_intent_data: { metadata: { top_up: "1" } }`. Payments made before
+you add the marks aren't recognised as top-ups.
+
+**1. Grant on payment**, from both `checkout.session.completed` and
+`checkout.session.async_payment_succeeded` (bank debits such as SEPA, Bacs
+and ACH are only paid at the second):
+
+```ts
+async function grantTopUp(session: Stripe.Checkout.Session) {
+  if (session.metadata?.top_up !== "1" || !session.client_reference_id) return; // not a top-up
+  if (session.payment_status !== "paid" || typeof session.payment_intent !== "string") return;
+  // Granted before, however long ago? (A repeated key only replays for 7 days.)
+  const { entries } = await ledger.listLedger({ idempotencyKey: session.payment_intent });
+  if (entries.some((e) => e.entryType === "GRANT")) return;
+  await ledger.addCredits(session.client_reference_id, creditsFor(session), {
+    idempotencyKey: session.payment_intent,
+    reason: "top-up",
+    metadata: { stripe_amount: session.amount_total },
+  });
+}
+```
+
+`stripe_amount` lets a partial refund take back its share of the credits.
+The lookup guards against a webhook you resend weeks later; within 7 days
+the key alone stops a second grant, even for two copies at the same moment.
+
+**2. Take back on refund**, from `refund.created` and `refund.updated` (a
+webhook endpoint on Stripe API version 2024-10-28 or later sends these):
+
+```ts
+const spent = (error: unknown) => error instanceof StrictLedgerApiError && error.code === "revoke_exceeds_unspent";
+
+async function takeBack(refund: Stripe.Refund) {
+  if (refund.status !== "succeeded" || typeof refund.payment_intent !== "string") return;
+  if (await alreadyFlagged(refund.id)) return; // see "Nothing left to take back"
+  const { entries } = await ledger.listLedger({ idempotencyKey: refund.payment_intent });
+  const grant = entries.find((e) => e.entryType === "GRANT");
+  if (!grant) {
+    const payment = await stripe.paymentIntents.retrieve(refund.payment_intent);
+    if (payment.metadata.top_up !== "1") return; // not a top-up
+    // Its grant isn't there yet: fail, so Stripe sends the refund again later.
+    throw new Error(`no grant yet for ${refund.payment_intent}`);
+  }
+  // Taken back before, however long ago? (A repeated key only replays for 7 days.)
+  for (const key of [`revoke:${refund.id}`, `revoke:${refund.id}:rest`]) {
+    const { entries: done } = await ledger.listLedger({ tenantId: grant.tenantId, idempotencyKey: key });
+    if (done.length > 0) return;
+  }
+  // A grant's entry keeps your metadata under `metadata`, next to its `reason`.
+  const paid = Number((grant.metadata.metadata as { stripe_amount?: number } | undefined)?.stripe_amount);
+  const credits = paid > 0 ? Math.floor((grant.deltaAvailable * refund.amount) / paid) : grant.deltaAvailable;
+  if (credits === 0) return;
+  try {
+    await ledger.revokeGrant(grant.tenantId, grant.id, {
+      credits,
+      reason: "payment refunded",
+      idempotencyKey: `revoke:${refund.id}`,
+    });
+  } catch (error) {
+    if (!spent(error)) throw error;
+    // The customer already spent some of them: take back what's left, and
+    // decide about the rest yourself.
+    const left = (error as StrictLedgerApiError & { body: { revocable_credits: number } }).body.revocable_credits;
+    let taken = 0;
+    if (left > 0) {
+      try {
+        const rest = await ledger.revokeGrant(grant.tenantId, grant.id, {
+          credits: left,
+          reason: "payment refunded, partly spent",
+          idempotencyKey: `revoke:${refund.id}:rest`,
+        });
+        taken = rest.revokedCredits;
+      } catch (error) {
+        if (!spent(error)) throw error; // spent meanwhile too
+      }
+    }
+    await flagForReview(refund.id, credits - taken); // keep it: see "Nothing left" below
+  }
+}
+```
+
+- **Only succeeded refunds** take credits back, so a pending refund takes
+  nothing until it goes through. Both events may report the same refund as
+  succeeded: within 7 days the `revoke:` keys make the second one change
+  nothing, and after that the lookup of those keys does.
+- **Nothing left to take back:** when the customer had spent all of it, the
+  refund writes no entry, so a run more than 7 days later would try again,
+  and could take credits added since. That's why `takeBack` skips the
+  refunds `flagForReview` already got: keep them in your own records.
+- **A refund before its grant** (the payment's webhook still on its way)
+  fails the webhook, and Stripe retries it until the grant is there.
+- **A refund that fails after succeeding** (`refund.failed`, or a
+  `refund.updated` back to `requires_action` because the bank returned the
+  money): if the ledger has an entry keyed `revoke:${refund.id}` or
+  `revoke:${refund.id}:rest`, give back what those took with `addCredits`,
+  keyed `refund-failed:${refund.id}`. A refund that failed while pending
+  took nothing, so there is nothing to give back. If that refund later
+  succeeds after all, `takeBack` sees its earlier entries and does nothing:
+  take the credits back by hand.
+- **Rounding:** each refund takes back its share rounded down, so several
+  partial refunds can leave a credit or two with the customer.
+- **Disputes:** when a dispute withdraws the funds
+  (`charge.dispute.funds_withdrawn`), take back the same way, with the
+  dispute's `payment_intent`, its `amount` and its id in the key. If you win
+  it (`charge.dispute.funds_reinstated`), give back what that took, as for a
+  failed refund. A dispute and a refund of the same payment can never take
+  back more than the grant gave.
+
+**3. Check every night** that no webhook was missed, by running both
+handlers again over recent payments and refunds. Their keys and lookups make
+a second run change nothing:
+
+```ts
+const since = Math.floor(Date.now() / 1000) - 7 * 86_400; // a week back
+const failed: string[] = [];
+for await (const session of stripe.checkout.sessions.list({ created: { gte: since }, status: "complete" })) {
+  await grantTopUp(session).catch((error) => failed.push(`${session.id}: ${error}`));
+}
+for await (const refund of stripe.refunds.list({ created: { gte: since } })) {
+  await takeBack(refund).catch((error) => failed.push(`${refund.id}: ${error}`));
+}
+if (failed.length > 0) await reportFailures(failed); // e.g. a refund whose payment was never granted
+```
+
+- **Look back far enough:** a week covers a session paid the day after it
+  was created and most bank debits. Use longer if your slowest payment
+  method takes longer to settle: both handlers check the ledger (and your
+  flagged refunds) before acting, so any lookback is safe.
+- **A grant found missing** means a payment's webhook never arrived. Run the
+  sessions first, as above, so a payment refunded meanwhile is granted and
+  then taken back by its refund in the same run; or, to keep it simpler,
+  report such sessions to a person instead of granting them.
+- **Reads:** each handler call costs a few reads, which don't count as
+  actions. At thousands of payments a night, collect the GRANT entries' keys
+  from one `exportLedger({ since })` first and look up only the ones missing.
 
 ## Move customers from another system
 
@@ -834,7 +1042,9 @@ Common codes on `StrictLedgerApiError`:
   A key replays the first answer it got, including refusals: a `reserve` that
   was refused with that key is still refused after a top-up. Use a new key for
   a new attempt. Keys are remembered for 7 days, longer than payment
-  providers retry a webhook (Stripe: up to 3 days).
+  providers retry a webhook (Stripe: up to 3 days). After that, a repeated
+  key acts again, but the ledger still shows what the first call wrote:
+  `listLedger({ idempotencyKey })` finds it at any time.
 - **Same key at the same moment:** two calls with the same key and customer
   at once (duplicate webhooks, a double click) are taken one at a time: the
   later one waits for the first and gets its answer. Nothing is applied
@@ -1031,6 +1241,17 @@ deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://strictledger-api.fly.dev`, the client's default.
 
+## Upgrading from 0.5
+
+0.6 adds options and changes nothing you call:
+- Ledger entries have a new field, `idempotencyKey`: the key of the call
+  that wrote them. `listLedger` and `exportLedger` take `idempotencyKey` to
+  find what one call wrote, at any time (see
+  [Export the ledger and balances](#export-the-ledger-and-balances) and
+  [Reconcile with Stripe](#reconcile-with-stripe)).
+- A hold can last up to 30 days (`ttlSeconds` up to 2,592,000; it was one
+  day). See [Hold credits until a review](#hold-credits-until-a-review).
+
 ## Upgrading from 0.4
 
 0.5 adds functions and changes nothing you call:
@@ -1126,6 +1347,10 @@ charge twice:
   and the server doesn't act again. It answers with the first response (same
   status, same body) and adds the header `Idempotent-Replayed: true`. That's
   how you retry safely after a timeout.
+- **Found later:** the ledger entries a request writes keep its key, so
+  `GET /v1/ledger?idempotency_key=...` finds them after the 7 days too.
+  Keys are kept for good, so don't put personal data, such as an email
+  address, in one.
 - **New action:** use a new key. A key answers with its first response, even
   a refusal. A reserve refused with 402 stays refused under that key after a
   top-up.
@@ -1246,7 +1471,7 @@ curl https://strictledger-api.fly.dev/v1/credits/reserve \
 | `tenant_id` | required | |
 | `feature` | required | What you meter, such as `"report"` |
 | `estimate_credits` | required | Credits to hold, at least 1 |
-| `ttl_seconds` | optional | How long the hold lives: 1–86,400, default 60 |
+| `ttl_seconds` | optional | How long the hold lives: 1–2,592,000 (30 days), default 60 |
 | `item_key` | optional | Charge this item only once. See [below](#charge-once-per-item-over-http). |
 | `metadata` | optional | Stored with the hold |
 
@@ -1530,6 +1755,7 @@ curl https://strictledger-api.fly.dev/v1/tenants/cus_123/wallet \
       "buckets": [{ "bucket_id": "170d2cc5-573b-4e96-87b9-8ef3b7658ec5", "amount": 42 }],
       "metadata": {},
       "grant_entry_id": null,
+      "idempotency_key": "4d8a9515-00cc-4421-8753-c3996a5d3cda:commit",
       "created_at": "2026-11-27T14:11:42.042317Z"
     }
   ]
@@ -1570,6 +1796,7 @@ curl "https://strictledger-api.fly.dev/v1/ledger?limit=500" \
 | `cursor` | optional | A page's `next_cursor`: continue after it |
 | `since` | optional | Only entries written at or after this time (RFC 3339) |
 | `tenant_id` | optional | Only this tenant's entries |
+| `idempotency_key` | optional | Only the entries written by the request with this `Idempotency-Key` |
 | `limit` | optional | Entries a page, 1 to 1000. Default 100 |
 
 ```json
@@ -1593,10 +1820,16 @@ curl "https://strictledger-api.fly.dev/v1/ledger?limit=500" \
   `invalid_cursor`. Export again without one; entries keep their `id`.
 - **Order:** about the order written; sort by `created_at` for the exact
   order.
-- **Filters:** `since` and `tenant_id` combine with `cursor`; keep sending
-  them on every page.
-- **Errors:** 400 `invalid_cursor`, `invalid_limit`, or `invalid_query` (an
-  unknown parameter or a bad `since`).
+- **Filters:** `since`, `tenant_id` and `idempotency_key` combine with
+  `cursor`; keep sending them on every page.
+- **Find a request by its key:** each entry has `idempotency_key`, the key
+  of the request that wrote it, kept for as long as the ledger is. Keys are
+  per tenant, so add `tenant_id` for one tenant's. Entries the clock wrote
+  (`EXPIRE`, `CREDIT_EXPIRE`) and entries written before keys were kept
+  (December 2026) have `null`.
+- **Errors:** 400 `invalid_cursor`, `invalid_limit`,
+  `invalid_idempotency_key`, or `invalid_query` (an unknown parameter or a
+  bad `since`).
 
 ### `GET /v1/tenants`
 

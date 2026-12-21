@@ -126,7 +126,11 @@ export interface ReserveParams {
   /** What the hold is for, e.g. `"report"`. Default {@link DEFAULT_FEATURE}. */
   feature?: string;
   estimateCredits: number;
-  /** How long the hold lives before the server's reaper returns it. Default 60. */
+  /**
+   * How long the hold lives before the server returns it, in seconds: 1 to
+   * 2,592,000 (30 days). Default 60. Hold for days while an order waits for
+   * a review; keep it short for work your process does itself.
+   */
   ttlSeconds?: number;
   metadata?: Metadata;
 }
@@ -229,6 +233,12 @@ export interface LedgerEntry {
   buckets: { bucketId: string; amount: number }[];
   /** For a REVOKE: the grant it took credits back from (that GRANT entry's `id`). */
   grantEntryId: string | null;
+  /**
+   * The idempotency key of the call that wrote it. `null` for entries the
+   * clock wrote (`EXPIRE`, `CREDIT_EXPIRE`) and for entries written before
+   * keys were kept (December 2026).
+   */
+  idempotencyKey: string | null;
   createdAt: string;
 }
 
@@ -269,6 +279,13 @@ export interface ListLedgerParams {
   since?: Date | string;
   /** Only this customer's entries. Default: every customer's. */
   tenantId?: string;
+  /**
+   * Only the entries written by the call with this idempotency key, such as
+   * the grant keyed on a Stripe payment. Works for as long as the ledger is
+   * kept, not only the 7 days a key replays. Keys are per customer, so
+   * without `tenantId` every customer's entries with this key come back.
+   */
+  idempotencyKey?: string;
   /** Entries a page, 1 to 1000. Default 100. */
   limit?: number;
 }
@@ -1337,6 +1354,7 @@ export class StrictLedgerClient {
       cursor: params.cursor,
       since: toIso(params.since),
       tenant_id: params.tenantId,
+      idempotency_key: params.idempotencyKey,
       limit: params.limit,
     });
     const { body } = await this.#request("GET", `/v1/ledger${query}`, undefined, undefined, options.signal, []);
@@ -2090,6 +2108,7 @@ function toLedgerEntry(raw: Json): LedgerEntry {
       .filter(isRecord)
       .map((b) => ({ bucketId: str(b.bucket_id), amount: num(b.amount) })),
     grantEntryId: typeof raw.grant_entry_id === "string" ? raw.grant_entry_id : null,
+    idempotencyKey: typeof raw.idempotency_key === "string" ? raw.idempotency_key : null,
     createdAt: str(raw.created_at),
   };
 }

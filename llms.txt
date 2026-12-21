@@ -226,8 +226,8 @@ else. The code samples below follow the rules; copy their shape.
       the user asks, and never with a test key (it's refused there).
 12. **Only import when asked.** Use `importCustomers` only when the user is
     moving customers from another billing system. Likewise, use
-    `revokeGrant` and the exports (see "Beyond the seven functions") only
-    when the user asks for what they do.
+    `revokeGrant`, the exports, the lookup by key and long holds (see
+    "Beyond the seven functions") only when the user asks for what they do.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
     rules apply. See the HTTP API section of the README.
 
@@ -237,7 +237,7 @@ else. The code samples below follow the rules; copy their shape.
 npm install strictledger-sdk
 ```
 
-Use version 0.5 or later, which has the seven functions below, the plan notices described here, and `revokeGrant` and the exports. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
+Use version 0.6 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports and the lookup by key. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
@@ -458,8 +458,33 @@ the full API, so they call the customer id `tenantId`.
   }
   ```
 
+- **Find what a call wrote, by its idempotency key:**
+  `listLedger({ idempotencyKey, tenantId? })` returns the entries the call
+  with that key wrote, for as long as the ledger is kept (a key replays for
+  7 days; the lookup has no limit). So a top-up given with
+  `idempotencyKey: paymentId` can be found from the refund webhook without
+  storing anything: its `GRANT` entry's `id` is the grant id. Entries the
+  clock wrote (`EXPIRE`, `CREDIT_EXPIRE`) have no key. Keys are kept for
+  good, so never put personal data (emails, names) in one. The README's
+  "Reconcile with Stripe" section has the full webhook and nightly check.
+
+  ```ts
+  const { entries } = await ledger.listLedger({ tenantId: userId, idempotencyKey: paymentId });
+  const grant = entries.find((e) => e.entryType === "GRANT");
+  // undefined: not granted, or not yet. On a refund webhook for a top-up,
+  // throw so the provider retries; don't return and lose the refund.
+  ```
+
+- **Hold credits while an order waits for a review** (payment alone
+  doesn't unlock it): `reserve({ tenantId, feature, estimateCredits,
+  ttlSeconds })` with `ttlSeconds` up to 2,592,000 (30 days), store the
+  `reservationId` with the order, then `commit` it when the order is
+  approved or `release` it when it's turned down. An unsettled hold is
+  returned when `ttlSeconds` runs out, so set it above the longest review.
+  The README's "Hold credits until a review" section has the code.
+
 - **Export the ledger** (for accounting, a data warehouse, or the app's own
-  reports): `exportLedger({ cursor?, since?, tenantId?, limit? })` yields
+  reports): `exportLedger({ cursor?, since?, tenantId?, idempotencyKey?, limit? })` yields
   pages of `{ entries, nextCursor, hasMore }`. Store the last `nextCursor`
   and pass it as `cursor` next time to get only new entries (use the
   cursor for this, not `since`); it never skips one, though an entry written
