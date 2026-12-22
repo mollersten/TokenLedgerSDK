@@ -991,7 +991,8 @@ Those can't be changed: sending the mode they already have changes nothing,
 so what `getSettings()` returns can always be passed back to
 `updateSettings`. Any other mode throws `not_available_in_test_mode` with a
 test key, and `mode_not_available` on the free plan, a trial or a custom
-plan (both 422).
+plan (both 422). `mode_not_available` is also the answer to `flex` for a
+billing period after the owner declined an upgrade.
 
 ## Errors
 
@@ -1106,12 +1107,18 @@ actions at once, then one every 12 seconds.
   line in 10 separate clock hours of a billing period moves up a plan: its
   owner is emailed at once, and 72 hours later the next plan's price applies
   from the next invoice (no proration) and its limits at once, unless the
-  owner declined. Declining keeps the plan and switches the account to Hard
-  Cap mode at the next renewal. One step per billing period. A period's
-  hours count until 72 hours before its renewal; later ones count toward the
-  next period.
+  owner declined. Declining keeps the plan, and the whole next billing period
+  runs in Hard Cap mode; until it's over, the owner can't switch back to Flex,
+  but can move up a plan on the account page at any time. One step per billing
+  period. A period's hours count until 72 hours before its renewal; later ones
+  count toward the next period.
 - **Hard Cap**: the plan's own rate and burst. Above them, a 429; the plan
-  never changes on its own.
+  never changes on its own. Switching to it while an upgrade is waiting
+  declines the upgrade.
+- **Dropping an upgrade before its first bill** ends its limits at once and
+  counts as declining it. A plan the owner moved up to on the account page is
+  billed once before it can be dropped. After the first bill, a drop keeps the
+  limits until the renewal, as they're paid for.
 - Switch with `updateSettings({ mode: "hard_cap" })` (see
   [Account settings](#account-settings)), or on the account page the emails
   link to.
@@ -2003,7 +2010,8 @@ Send either field or both; the one left out stays as it is. `PATCH` needs no
   can't be changed, and sending the mode they already have is accepted and
   changes nothing. Any other mode is refused with 422
   `not_available_in_test_mode` for a test key, and `mode_not_available` on
-  the free plan, a trial or a custom plan.
+  the free plan, a trial or a custom plan, and for `flex` after an upgrade was
+  declined, until a whole billing period has run in Hard Cap mode.
 
 ```bash
 curl -X PATCH https://strictledger-api.fly.dev/v1/settings \

@@ -566,7 +566,7 @@ const IMPORT_PURCHASES_PER_CALL = 5_000;
  * - `flex` (the default): spikes are absorbed up to the plan's Flex ceiling
  *   instead of refused. An account above its plan's hourly line in 10 hours
  *   of a billing period moves up a plan, after a 72-hour notice its owner
- *   can decline.
+ *   can decline (the next billing period then runs in `hard_cap`).
  * - `hard_cap`: actions above the plan's rate get a 429 `rate_limited` (with
  *   `Retry-After`), and the plan never changes on its own.
  */
@@ -1793,7 +1793,8 @@ export class StrictLedgerClient {
    * - `{ mode: "hard_cap" }` or `{ mode: "flex" }` switches a Basic, Startup
    *   or Scale plan's mode (see `PlanMode`). Refused with
    *   `not_available_in_test_mode` (422) for a test key, and with
-   *   `mode_not_available` (422) on the free and custom plans.
+   *   `mode_not_available` (422) on the free and custom plans, and for
+   *   `flex` for a billing period after an upgrade was declined.
    * Takes effect at once for every tenant of the account. (A `mode: null`
    * from `getSettings` is left out, so its result can be passed back.)
    */
