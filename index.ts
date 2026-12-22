@@ -15,7 +15,8 @@
  * real customers: same code, separate balances, never billed.
  *
  * Zero runtime dependencies: uses the platform's `fetch`, `AbortController`
- * and `crypto.randomUUID` (Node 20+, Deno, Bun, modern browsers).
+ * and `crypto.randomUUID` (Node 20+, Deno, Bun). Server-side only: the API key
+ * is a secret.
  *
  * Every mutating call sends an `Idempotency-Key`. Network failures and 5xx
  * responses are retried with the *same* key, so a retry can never charge a
@@ -61,8 +62,9 @@ export const DEFAULT_FEATURE = "default";
 
 export interface StrictLedgerClientOptions {
   /**
-   * API base URL. Defaults to {@link DEFAULT_BASE_URL}, the hosted API. Set
-   * it to reach another server, e.g. `http://127.0.0.1:8080` for a local one.
+   * Where requests are sent. Defaults to {@link DEFAULT_BASE_URL}, the hosted
+   * API. Set it only to go through a proxy of your own, or to reach a fake
+   * server in your tests.
    */
   baseUrl?: string;
   /**
@@ -1446,8 +1448,8 @@ export class StrictLedgerClient {
    * Reserve credits, run `callback`, then commit what it reports using. If the
    * callback throws, the hold is released and the original error is rethrown.
    *
-   * If the process dies mid-callback, the server's TTL reaper returns the hold
-   * after `ttlSeconds`, so credits are never stranded.
+   * If the process dies mid-callback, the hold is returned by itself after
+   * `ttlSeconds`, so credits are never stranded.
    *
    * If the cost goes over the hold and the balance cannot cover the rest, the
    * hold itself is charged and the shortfall is in `uncoveredCredits`. If the

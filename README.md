@@ -59,7 +59,6 @@ process crashes.
 - [Upgrading from `VaultClient`](#upgrading-from-vaultclient)
 - [HTTP API (any language)](#http-api-any-language)
 - [Performance](#performance)
-- [Development](#development)
 
 ## Install
 
@@ -1236,7 +1235,6 @@ import { StrictLedgerClient } from "strictledger-sdk";
 
 const ledger = new StrictLedgerClient({
   apiKey: process.env.STRICTLEDGER_API_KEY!, // required
-  baseUrl: "http://127.0.0.1:8080",         // default: the hosted API
   timeoutMs: 10_000,
   maxRetries: 2,
   retryDelayMs: 200,
@@ -1247,7 +1245,7 @@ const ledger = new StrictLedgerClient({
 | Option | Default | |
 | --- | --- | --- |
 | `apiKey` | (required) | Your secret API key: `sl_live_…` for real customers, `sl_test_…` for [test mode](#test-mode). |
-| `baseUrl` | `https://strictledger-api.fly.dev` | Another server, such as a self-hosted or local one. Exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
+| `baseUrl` | `https://strictledger-api.fly.dev` | Where requests are sent. You only need it to go through a proxy of your own, or to reach a fake server in your tests. The default is exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
 | `timeoutMs` | `10000` | Timeout for each attempt, in milliseconds. |
 | `maxRetries` | `2` | Retries for network errors, 5xx responses and `rate_limited`. |
 | `retryDelayMs` | `200` | Base delay for exponential backoff, in milliseconds. |
@@ -2033,11 +2031,9 @@ server is up. `/healthz` also checks that the server can reach its database.
 
 ## Performance
 
-Measured on 2026-12-14 against the production API (then named TokenLedger).
-The setup was one shared-CPU machine in London with 35 direct connections to
-a Postgres database in Ireland. One client ran from Europe, raising the number
-of requests in flight step by step. Each step ran for 15 seconds on an account
-with no rate limits.
+Measured on 2026-12-14 against the production API. One client ran from Europe,
+raising the number of requests in flight step by step. Each step ran for 15
+seconds on an account with no rate limits.
 
 A step **passes** only if p95 latency is under 500 ms, p99 is under 1 s, and
 fewer than 2% of requests fail. The table shows the busiest step that passed
@@ -2054,41 +2050,17 @@ include about 40 ms of network between the client and the API.
 These limits are shared by all accounts on the API. These are the numbers for
 the API itself, before any plan limit.
 
-- **Reads are limited by database round trips.** Each read takes 5 round trips
-  between London and Ireland, about 15 ms each, over 35 connections. That
-  works out to about 480 reads a second.
-- **Charges are limited by the machine's CPU quota.** The shared CPU has a
-  burst allowance, and Fly throttles the machine once it is used up, which
-  happened at 48 in flight. No request failed. Instead, latency rose.
 - **One customer is the slowest case.** A charge holds that customer's wallet
   until it finishes, so heavy traffic on one customer runs one charge at a
   time. Spread across customers, charges run in parallel.
-- **Above the limit, requests wait instead of failing.** In an earlier run that
-  went further, no request returned an error until about 1,000 were in flight.
-  Past that point, requests timed out at the client's 15 s limit. Keep the
-  SDK's default timeout and retries, so that a slow request is retried with
-  the same idempotency key.
+- **Past the API's capacity, requests wait instead of failing.** With 48
+  charge requests in flight, the step missed the latency target, but no request
+  failed. In an earlier run that went further, no request returned an error
+  until about 1,000 were in flight. Past that point, requests timed out at the
+  load tester's 15 s limit. Keep the SDK's default timeout and retries, so that
+  a slow request is retried with the same idempotency key.
 - **Credits stayed correct.** After each run, every wallet's balance matched
   the sum of its ledger entries, and no hold was left open.
-
-## Development
-
-Install the dev dependency (TypeScript), then typecheck. CI runs the typecheck
-on Node 20 and the latest Node:
-
-```bash
-npm install
-```
-
-```bash
-npm run typecheck
-```
-
-`npm run build` writes `dist/`. `npm publish` typechecks and builds first.
-
-The end-to-end checks in [`test/`](test) need a StrictLedger server running
-locally and an API key in a file. Each file's header says how to run it. They
-refuse to run against anything but a local server.
 
 ## License
 
