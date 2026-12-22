@@ -234,6 +234,8 @@ else. The code samples below follow the rules; copy their shape.
     moving customers from another billing system. Likewise, use
     `revokeGrant`, the exports, the lookup by key and long holds (see
     "Beyond the seven functions") only when the user asks for what they do.
+    **`deleteCustomer` can't be undone:** never call it yourself to test or
+    clean up with a live key, and only build it in where the user asks for it.
 13. **Not JavaScript or TypeScript?** Call the HTTP API directly. The same
     rules apply. See the HTTP API section of the README.
 
@@ -243,7 +245,7 @@ else. The code samples below follow the rules; copy their shape.
 npm install strictledger-sdk
 ```
 
-Use version 0.7 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports, the lookup by key and charges that can be retried under the same key. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
+Use version 0.8 or later, which has the seven functions below, the plan notices described here, `revokeGrant`, the exports, the lookup by key, charges that can be retried under the same key, `getCustomerData` and `deleteCustomer`. ESM with TypeScript types included. Runs on Node 20+, Deno (`npm:strictledger-sdk`) and Bun.
 
 ```ts
 // Create one client on the server and reuse it.
@@ -416,7 +418,7 @@ order.
 | Call | Actions |
 | --- | --- |
 | `addCredits`, `charge`, `meter`, `chargeOnce` | 1 each, even when refused for lack of credits, and even when `chargeOnce` finds the item already owned |
-| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances` | 0 |
+| `getBalance`, `refund`, `importCustomers`, `revokeGrant`, `exportLedger`, `exportBalances`, `getCustomerData`, `deleteCustomer` | 0 |
 
 Finishing a charge never counts again, and it's let through even at the
 plan's limit, so a charge that has started completes.
@@ -512,6 +514,29 @@ the full API, so they call the customer id `tenantId`.
   `availableCredits`, `reservedCredits`, `expiringCredits`,
   `permanentCredits` and `nextExpiryAt`.
 
+- **Show or delete what is stored about a customer** (GDPR requests, or the
+  app's own "download my data" and "delete my account"):
+  `getCustomerData(customerId)` returns everything as plain data, ready for
+  `JSON.stringify`. `deleteCustomer(customerId)` deletes everything about
+  them, credits left included, and **can't be undone**.
+  - Only for the signed-in user themselves or an admin, with the id taken
+    from the server's own authentication (rule 4), and only after they
+    confirmed it.
+  - When an app deletes an account: cancel the subscription at the payment
+    provider first, then call `deleteCustomer`, then delete the app's own
+    rows, which hold the link between the id and the person. If
+    `deleteCustomer` throws `wallet_not_found`, the customer never had
+    credits: carry on. On any other error, keep the app's rows and try again
+    later: the deletion must have answered before the id is thrown away.
+  - An id that never had credits isn't blocked. So in the payment webhook,
+    check that the user still exists before calling `addCredits`: a first
+    payment that arrives after the account was deleted would otherwise
+    create the customer.
+  - For 30 days, `addCredits` for that id throws `tenant_deleted` (410). In a
+    payment webhook, that means the account is gone: record it, tell the
+    app's owner (the payment may have to be refunded), and answer the webhook
+    with a 200, as sending it again never helps.
+
 Because an owned item still costs an action, don't call `chargeOnce` to
 render pages or lists. Call it when the user asks for the item, and show
 what they already have from the app's own records.
@@ -588,15 +613,27 @@ export async function paymentWebhook(rawBody: string, signature: string): Promis
   // metadata the app itself set when it created the checkout.
   const { paymentId, userId, credits } = event;
   if (await db.paymentCredited(paymentId)) return new Response("ok");
+  if (!(await db.userExists(userId))) return paymentForDeletedUser(paymentId);
   try {
     await ledger.addCredits(userId, credits, { idempotencyKey: paymentId, reason: `payment ${paymentId}` });
   } catch (error) {
+    if (error instanceof StrictLedgerApiError && error.code === "tenant_deleted") return paymentForDeletedUser(paymentId);
     console.error("payment not credited yet; the provider will retry", { paymentId, error });
     return new Response("retry later", { status: 503 });
   }
   // INSERT ... ON CONFLICT (payment_id) DO NOTHING: a duplicate that got
   // here first already recorded it, which is fine.
   await db.recordPaymentCredited(paymentId);
+  return new Response("ok");
+}
+
+// The account was deleted before its payment arrived. No credits, and a 200:
+// sending the event again can't help. A person decides about the money:
+// `alertOwner` is the one from "Install and set up"; without one, the log has it.
+async function paymentForDeletedUser(paymentId: string): Promise<Response> {
+  const message = `Payment ${paymentId} is for a deleted account: no credits were given, and it may have to be refunded.`;
+  console.error(message);
+  await alertOwner(message);
   return new Response("ok");
 }
 
@@ -802,6 +839,8 @@ export async function balanceOf(userId: string): Promise<Response> {
     unspent of that grant (the customer spent it);
   - `reservation_not_found` (404): the charge id isn't one of this
     customer's charges;
+  - `tenant_deleted` (410): credits for a customer that was deleted with
+    `deleteCustomer` in the last 30 days. Retrying never helps;
   - `import_in_progress` (409): two imports are already running for the
     account. Wait for them to finish, then run the next;
   - `idempotency_key_mismatch` (422): the `idempotencyKey` was already used

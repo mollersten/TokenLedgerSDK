@@ -68,11 +68,16 @@ const stripe = {
 const flagged: { refundId: string; credits: number }[] = [];
 const flagForReview = async (refundId: string, credits: number) => void flagged.push({ refundId, credits });
 const alreadyFlagged = async (refundId: string) => flagged.some((f) => f.refundId === refundId);
+const deletedCustomers = new Set<string>();
+const isCustomer = async (id: string) => !deletedCustomers.has(id);
+const paidAfterDeletion: string[] = [];
+const paymentOfDeletedCustomer = (session: Session) => void paidAfterDeletion.push(session.id);
 const creditsFor = (session: Session) => session.amount_total / 10; // 10 cents a credit
 
 async function grantTopUp(session: Session) {
   if (session.metadata?.top_up !== "1" || !session.client_reference_id) return; // not a top-up
   if (session.payment_status !== "paid" || typeof session.payment_intent !== "string") return;
+  if (!(await isCustomer(session.client_reference_id))) return paymentOfDeletedCustomer(session); // see "Deleted customers"
   // Granted before, however long ago? (A repeated key only replays for 7 days.)
   const { entries } = await ledger.listLedger({ idempotencyKey: session.payment_intent });
   if (entries.some((e) => e.entryType === "GRANT")) return;
@@ -93,6 +98,8 @@ async function takeBack(refund: Refund) {
   if (!grant) {
     const payment = await stripe.paymentIntents.retrieve(refund.payment_intent);
     if (payment.metadata.top_up !== "1") return; // not a top-up
+    const customer = payment.metadata.customer_id;
+    if (customer && !(await isCustomer(customer))) return; // deleted, and their credits with them
     // Its grant isn't there yet: fail, so Stripe sends the refund again later.
     throw new Error(`no grant yet for ${refund.payment_intent}`);
   }
@@ -134,7 +141,7 @@ async function takeBack(refund: Refund) {
 /** A paid top-up session, its PaymentIntent marked as a top-up. */
 function paidSession(c: string, amount: number): Session {
   const pi = paymentId();
-  paymentIntents.set(pi, { metadata: { top_up: "1" } });
+  paymentIntents.set(pi, { metadata: { top_up: "1", customer_id: c } });
   return {
     id: `cs_${pi}`,
     metadata: { top_up: "1" },
@@ -238,6 +245,24 @@ await check("a refund before its grant fails so Stripe retries; other payments a
   assert.equal(await ledger.getBalance(c), 0);
   // A payment that isn't a top-up: nothing to do, and no retry.
   await takeBack({ id: `re_${run}_4`, status: "succeeded", payment_intent: `pi_${run}_other`, amount: 100 });
+});
+
+await check("a deleted customer's old payment and refund are left alone", async () => {
+  const c = customer();
+  const session = paidSession(c, 1000);
+  await grantTopUp(session);
+  await ledger.deleteCustomer(c);
+  deletedCustomers.add(c);
+  let grants = 0;
+  const addCredits = ledger.addCredits.bind(ledger);
+  ledger.addCredits = async (...args: Parameters<typeof addCredits>) => (grants++, addCredits(...args));
+  // The ledger no longer knows the payment, and in 30 days the id is free again.
+  await grantTopUp(session);
+  await takeBack({ id: `re_${run}_5`, status: "succeeded", payment_intent: session.payment_intent, amount: 1000 });
+  ledger.addCredits = addCredits;
+  assert.equal(grants, 0);
+  assert.deepEqual(paidAfterDeletion, [session.id]); // somebody hears about it
+  assert.equal(await ledger.getBalance(c), 0);
 });
 
 await check("the nightly run grants a missed payment and changes nothing else", async () => {

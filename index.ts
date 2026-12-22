@@ -11,6 +11,11 @@
  *   importCustomers(customers)                        → { imported, failed, … }
  *   refund(tenantId, chargeId)                        → new balance
  *
+ * When a customer asks what is stored about them, or to be deleted:
+ *
+ *   getCustomerData(tenantId)                         → everything stored
+ *   deleteCustomer(tenantId)                          → { deletedAt, … }
+ *
  * A test key (`sl_test_…`) reaches the account's test data instead of the
  * real customers: same code, separate balances, never billed.
  *
@@ -345,6 +350,76 @@ export interface BalancePage {
 // ---------------------------------------------------------------------------
 // withCreditHold
 // ---------------------------------------------------------------------------
+
+/** Everything stored about one customer, as `getCustomerData` returns it. */
+export interface CustomerData {
+  tenantId: string;
+  availableCredits: number;
+  reservedCredits: number;
+  expiringCredits: number;
+  permanentCredits: number;
+  updatedAt: string;
+  /** When the customer was moved over from another system, if they were. */
+  imported: { firstImportedAt: string; creditsImportedAt: string | null; creditsImportKey: string | null } | null;
+  /** Every change of the balance, oldest first. */
+  ledger: LedgerEntry[];
+  /** Every charge, and every hold that never became one, oldest first. */
+  charges: CustomerCharge[];
+  /** Every grant of credits that expire, also the ones that are used up. */
+  expiringCreditGrants: CustomerExpiringCredits[];
+  /** The items they own (`chargeOnce`). */
+  items: CustomerItem[];
+  /** The last days' requests, and the answers kept to replay if they're sent again. */
+  requests: CustomerRequest[];
+}
+
+export interface CustomerCharge {
+  reservationId: string;
+  status: ReservationStatus;
+  feature: string;
+  itemKey: string | null;
+  reservedCredits: number;
+  /** Null until (and unless) the hold is charged. */
+  chargedCredits: number | null;
+  refundedCredits: number;
+  metadata: Metadata;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerExpiringCredits {
+  bucketId: string;
+  grantedCredits: number;
+  remainingCredits: number;
+  reason: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface CustomerItem {
+  feature: string;
+  itemKey: string;
+  creditsPaid: number;
+  /** Null when the purchase was imported from another system. */
+  reservationId: string | null;
+  purchasedAt: string;
+}
+
+export interface CustomerRequest {
+  idempotencyKey: string;
+  endpoint: string;
+  responseStatus: number;
+  responseBody: unknown;
+  createdAt: string;
+}
+
+export interface DeleteCustomerResult {
+  tenantId: string;
+  deletedAt: string;
+  /** Until then the id can't be used again (`tenant_deleted`). */
+  idBlockedUntil: string;
+}
 
 export interface CreditHoldOptions extends Omit<ReserveParams, "retryEndedHold"> {
   /**
@@ -1445,6 +1520,119 @@ export class StrictLedgerClient {
   }
 
   /**
+   * Everything stored about one customer: balances, ledger, charges, expiring
+   * credits, items and recent requests. For when they ask you what you have
+   * about them (GDPR), or want a copy: the result is plain data, ready for
+   * `JSON.stringify`.
+   *
+   * It reads every page and holds it all in memory. A page of 1,000 records
+   * costs 10 of the plan's reads.
+   *
+   * @throws StrictLedgerApiError `wallet_not_found` (404) if there is no such
+   *   customer.
+   */
+  async getCustomerData(tenantId: string, options: Pick<RequestOptions, "signal"> = {}): Promise<CustomerData> {
+    const path = `/v1/tenants/${encodeURIComponent(tenantId)}/data`;
+    const records: Json[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const query = queryString({ cursor, limit: 1000 });
+      const { body } = await this.#request("GET", `${path}${query}`, undefined, undefined, options.signal, []);
+      if (Array.isArray(body.records)) records.push(...body.records.filter(isRecord));
+      if (body.has_more === true && typeof body.next_cursor === "string") {
+        cursor = body.next_cursor;
+        continue;
+      }
+      const of = (type: string) => records.filter((r) => r.type === type);
+      const imported = isRecord(body.imported) ? body.imported : null;
+      return {
+        tenantId: str(body.tenant_id),
+        availableCredits: num(body.available_credits),
+        reservedCredits: num(body.reserved_credits),
+        expiringCredits: num(body.expiring_credits),
+        permanentCredits: num(body.permanent_credits),
+        updatedAt: str(body.updated_at),
+        imported: imported && {
+          firstImportedAt: str(imported.first_imported_at),
+          creditsImportedAt: strOrNull(imported.credits_imported_at),
+          creditsImportKey: strOrNull(imported.credits_import_key),
+        },
+        ledger: of("ledger_entry").map(toLedgerEntry),
+        charges: of("charge").map((r) => ({
+          reservationId: str(r.reservation_id),
+          status: str(r.status) as ReservationStatus,
+          feature: str(r.feature),
+          itemKey: strOrNull(r.item_key),
+          reservedCredits: num(r.reserved_credits),
+          chargedCredits: typeof r.charged_credits === "number" ? r.charged_credits : null,
+          refundedCredits: num(r.refunded_credits),
+          metadata: isRecord(r.metadata) ? r.metadata : {},
+          expiresAt: str(r.expires_at),
+          createdAt: str(r.created_at),
+          updatedAt: str(r.updated_at),
+        })),
+        expiringCreditGrants: of("expiring_credits").map((r) => ({
+          bucketId: str(r.bucket_id),
+          grantedCredits: num(r.granted_credits),
+          remainingCredits: num(r.remaining_credits),
+          reason: strOrNull(r.reason),
+          expiresAt: str(r.expires_at),
+          createdAt: str(r.created_at),
+        })),
+        items: of("item").map((r) => ({
+          feature: str(r.feature),
+          itemKey: str(r.item_key),
+          creditsPaid: num(r.credits_paid),
+          reservationId: strOrNull(r.reservation_id),
+          purchasedAt: str(r.purchased_at),
+        })),
+        requests: of("request").map((r) => ({
+          idempotencyKey: str(r.idempotency_key),
+          endpoint: str(r.endpoint),
+          responseStatus: num(r.response_status),
+          responseBody: r.response_body,
+          createdAt: str(r.created_at),
+        })),
+      };
+    }
+  }
+
+  /**
+   * Delete a customer and everything stored about them, for good: balance,
+   * credits, ledger, charges, items and requests. For when they ask to be
+   * erased (GDPR). **This can't be undone**, so save what you need first
+   * (`getCustomerData`), such as records your bookkeeping has to keep.
+   *
+   * Credits they have left are lost. Work under way for them can't be charged
+   * any more: `commit` answers `wallet_not_found`.
+   *
+   * A webhook that is delivered late can't bring them back: for 30 days the
+   * id gets no new balance, and `addCredits` or `grant` for it throws
+   * `tenant_deleted` (410). Only a hash of the id is kept for that. Safe to
+   * call again in that time: it answers the same.
+   *
+   * It waits up to 5 minutes for a customer with a very long history. If it
+   * throws anyway (a timeout, `wallet_busy`), the deletion may still finish:
+   * call it again until it answers.
+   *
+   * @throws StrictLedgerApiError `wallet_not_found` (404) if there is no such
+   *   customer, so a mistyped id is noticed. Such an id isn't blocked: a first
+   *   payment that arrives later still gives it credits.
+   */
+  async deleteCustomer(tenantId: string, options: Pick<RequestOptions, "signal"> = {}): Promise<DeleteCustomerResult> {
+    // An empty id would be another address, not a customer.
+    if (!tenantId) throw new TypeError("deleteCustomer: tenantId is empty");
+    const path = `/v1/tenants/${encodeURIComponent(tenantId)}`;
+    // A long history takes a while, and a retry would only wait behind it.
+    const { body } = await this.#request("DELETE", path, undefined, undefined, options.signal, [], 300_000);
+    return {
+      tenantId: str(body.tenant_id),
+      deletedAt: str(body.deleted_at),
+      idBlockedUntil: str(body.id_blocked_until),
+    };
+  }
+
+  /**
    * Reserve credits, run `callback`, then commit what it reports using. If the
    * callback throws, the hold is released and the original error is rethrown.
    *
@@ -1912,7 +2100,7 @@ export class StrictLedgerClient {
   }
 
   async #request(
-    method: "GET" | "POST" | "PATCH",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     payload: Json | undefined,
     idempotencyKey: string | undefined,
@@ -2037,6 +2225,10 @@ function num(value: unknown): number {
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : String(value ?? "");
+}
+
+function strOrNull(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
 }
 
 function toSettings(body: Json): AccountSettings {

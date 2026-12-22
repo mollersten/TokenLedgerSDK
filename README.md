@@ -43,6 +43,7 @@ process crashes.
 - [Check a balance](#check-a-balance)
 - [Take back a grant](#take-back-a-grant)
 - [Export the ledger and balances](#export-the-ledger-and-balances)
+- [Show or delete a customer's data](#show-or-delete-a-customers-data)
 - [Reconcile with Stripe](#reconcile-with-stripe)
 - [Move customers from another system](#move-customers-from-another-system)
 - [Account settings](#account-settings)
@@ -51,6 +52,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.7](#upgrading-from-07)
 - [Upgrading from 0.6](#upgrading-from-06)
 - [Upgrading from 0.5](#upgrading-from-05)
 - [Upgrading from 0.4](#upgrading-from-04)
@@ -751,6 +753,43 @@ Exports are reads: they don't count toward your plan's action limits. A page
 costs one of its reads a second per 100 rows of `limit`, so a page of 1,000
 costs 10.
 
+## Show or delete a customer's data
+
+When one of your customers asks what is stored about them, or asks to be
+deleted (their rights under the GDPR), these two calls do it:
+
+```ts
+const data = await ledger.getCustomerData("cus_123");
+await saveFile("cus_123.json", JSON.stringify(data, null, 2));
+
+await ledger.deleteCustomer("cus_123"); // for good
+```
+
+- **`getCustomerData`** returns everything: balances, every ledger entry,
+  every charge and hold, credits that expire, the items they own, and the
+  requests of the last days with their stored answers.
+- **`deleteCustomer`** deletes all of that at once. **It can't be undone.**
+  Credits they have left are lost, so refund them first if you owe them
+  that, and save what your bookkeeping has to keep.
+- **They don't come back by accident:** a payment webhook that arrives late
+  would otherwise give a deleted customer new credits. For 30 days,
+  `addCredits`, `grant` and imports for that id are refused with
+  `tenant_deleted` (410). Only a hash of the id is kept for that. For a new
+  customer, use a new id.
+- **Work that is under way** when you delete can't be charged: `commit`
+  throws `wallet_not_found`.
+- **Safe to repeat:** for 30 days, deleting again answers the same. An id that
+  never existed throws `wallet_not_found`, so you notice a typo. Such an id
+  isn't blocked, so in your payment webhook, check that the user still exists
+  before you give credits.
+- **A very long history** takes a while: the call waits up to 5 minutes. If it
+  throws `wallet_busy` or a network error, the deletion may still finish, so
+  call it again until it answers.
+- **Your own copies are yours to delete:** what you've saved from exports, and
+  the link between the id and the person in your own database.
+
+Both work with test keys too, and neither counts as an action.
+
 ## Reconcile with Stripe
 
 Three pieces keep your credits in step with Stripe: grant when a payment
@@ -761,9 +800,12 @@ id, and the ledger keeps it for good, so you never need to store a grant
 id. The examples use one-off payments through Checkout (`mode: "payment"`),
 with your customer id in `client_reference_id`. Mark each top-up, and its
 PaymentIntent, when you create the session, so the handlers can tell top-ups
-from your other payments: `metadata: { top_up: "1" }` and
-`payment_intent_data: { metadata: { top_up: "1" } }`. Payments made before
-you add the marks aren't recognised as top-ups.
+from your other payments and whose they are: `metadata: { top_up: "1" }` and
+`payment_intent_data: { metadata: { top_up: "1", customer_id: "cus_123" } }`.
+Payments made before you add the marks aren't recognised as top-ups.
+Two functions in the examples are yours: `isCustomer(id)` says whether that
+customer still exists in your own database, and `paymentOfDeletedCustomer(session)`
+tells you about a payment for one that doesn't.
 
 **1. Grant on payment**, from both `checkout.session.completed` and
 `checkout.session.async_payment_succeeded` (bank debits such as SEPA, Bacs
@@ -773,6 +815,7 @@ and ACH are only paid at the second):
 async function grantTopUp(session: Stripe.Checkout.Session) {
   if (session.metadata?.top_up !== "1" || !session.client_reference_id) return; // not a top-up
   if (session.payment_status !== "paid" || typeof session.payment_intent !== "string") return;
+  if (!(await isCustomer(session.client_reference_id))) return paymentOfDeletedCustomer(session); // see "Deleted customers"
   // Granted before, however long ago? (A repeated key only replays for 7 days.)
   const { entries } = await ledger.listLedger({ idempotencyKey: session.payment_intent });
   if (entries.some((e) => e.entryType === "GRANT")) return;
@@ -802,6 +845,8 @@ async function takeBack(refund: Stripe.Refund) {
   if (!grant) {
     const payment = await stripe.paymentIntents.retrieve(refund.payment_intent);
     if (payment.metadata.top_up !== "1") return; // not a top-up
+    const customer = payment.metadata.customer_id;
+    if (customer && !(await isCustomer(customer))) return; // deleted, and their credits with them
     // Its grant isn't there yet: fail, so Stripe sends the refund again later.
     throw new Error(`no grant yet for ${refund.payment_intent}`);
   }
@@ -861,6 +906,16 @@ async function takeBack(refund: Stripe.Refund) {
   took nothing, so there is nothing to give back. If that refund later
   succeeds after all, `takeBack` sees its earlier entries and does nothing:
   take the credits back by hand.
+- **Deleted customers:** `deleteCustomer` deletes the ledger entries these
+  handlers look for, so they would see an old payment as never granted. The id
+  is only blocked for 30 days, so after that a payment run again would give
+  the customer their old credits back. That's what the `isCustomer` checks are
+  for. A payment that arrives after the deletion isn't granted either:
+  `paymentOfDeletedCustomer` should tell you once, so that you can refund it
+  in Stripe. The nightly check also passes it payments from before the
+  deletion, whose credits the customer did get: leave those alone. (A refund of
+  a payment without `customer_id` in its PaymentIntent can't be matched, and
+  shows up as a failure in the nightly check.)
 - **Rounding:** each refund takes back its share rounded down, so several
   partial refunds can leave a credit or two with the customer.
 - **Disputes:** when a dispute withdraws the funds
@@ -888,8 +943,9 @@ if (failed.length > 0) await reportFailures(failed); // e.g. a refund whose paym
 
 - **Look back far enough:** a week covers a session paid the day after it
   was created and most bank debits. Use longer if your slowest payment
-  method takes longer to settle: both handlers check the ledger (and your
-  flagged refunds) before acting, so any lookback is safe.
+  method takes longer to settle: both handlers check the ledger, your flagged
+  refunds and whether the customer still exists before acting, so any lookback
+  is safe.
 - **A grant found missing** means a payment's webhook never arrived. Run the
   sessions first, as above, so a payment refunded meanwhile is granted and
   then taken back by its refund in the same run; or, to keep it simpler,
@@ -1028,8 +1084,9 @@ Common codes on `StrictLedgerApiError`:
 | 400 | A request the server refuses before acting: `invalid_request` (unknown field or wrong type), `invalid_json`, `missing_idempotency_key`, or `invalid_<field>` such as `invalid_amount` |
 | 401 | `missing_api_key`, `invalid_api_key` |
 | 403 | `account_suspended`, `tenant_limit_reached` |
-| 404 | `wallet_not_found` (the tenant has never been granted credits), `reservation_not_found`, `grant_not_found` |
+| 404 | `wallet_not_found` (the tenant has never been granted credits, or was deleted), `reservation_not_found`, `grant_not_found` |
 | 409 | `item_charge_in_progress`, `import_in_progress`, `reservation_not_pending`, `charge_not_refundable` |
+| 410 | `tenant_deleted`: a grant or an import for a customer you deleted in the last 30 days. Don't retry it |
 | 422 | `idempotency_key_mismatch`, `idempotency_key_reused`, `invalid_expires_at`, `balance_overflow`, `refund_exceeds_charge`, `revoke_exceeds_unspent`, `not_an_item_charge`, `item_not_owned`, `mode_not_available`, `not_available_in_test_mode` |
 | 429 | `rate_limited` (retried automatically), `hourly_limit_exceeded` (test keys and some custom plans), `monthly_quota_exceeded`, `import_limit_reached` |
 | 503 | `wallet_busy`, `service_busy` (retried automatically) |
@@ -1268,6 +1325,13 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
 `https://strictledger-api.fly.dev`, the client's default.
+
+## Upgrading from 0.7
+
+0.8 adds two functions and changes nothing you call: `getCustomerData` and
+`deleteCustomer` (see
+[Show or delete a customer's data](#show-or-delete-a-customers-data)). A grant
+for a customer you deleted in the last 30 days throws `tenant_deleted` (410).
 
 ## Upgrading from 0.6
 
@@ -1915,6 +1979,74 @@ Like the wallet, it leaves out credits past their expiry date.
 
 Both exports are reads: they don't count as actions. A page costs one read
 per 100 rows of its `limit` (default 100: one read).
+
+### `GET /v1/tenants/{tenant_id}/data`
+
+Everything stored about one tenant: its balances, and all its records, a page
+at a time. See
+[Show or delete a customer's data](#show-or-delete-a-customers-data).
+
+```bash
+curl "https://strictledger-api.fly.dev/v1/tenants/cus_123/data?limit=1000" \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
+```
+
+```json
+{
+  "tenant_id": "cus_123",
+  "available_credits": 1457,
+  "reserved_credits": 0,
+  "expiring_credits": 457,
+  "permanent_credits": 1000,
+  "updated_at": "2026-12-22T14:11:42.411360Z",
+  "imported": null,
+  "records": [
+    { "type": "ledger_entry", "entry_type": "GRANT", "delta_available": 1000, "...": "..." },
+    { "type": "charge", "status": "COMMITTED", "charged_credits": 43, "...": "..." }
+  ],
+  "next_cursor": "c_1798380702042317_fe15aef3-ea17-47b0-a9e6-1e94f20b588b",
+  "has_more": true
+}
+```
+
+Takes `cursor` (a page's `next_cursor`) and `limit` (1 to 1000, default 100).
+The records come type by type, oldest first within the first three:
+
+| `type` | What it is |
+| --- | --- |
+| `ledger_entry` | A change of the balance, as in [`GET /v1/ledger`](#get-v1ledger) |
+| `charge` | A hold, and what was charged of it: `reservation_id`, `status`, `feature`, `item_key`, `reserved_credits`, `charged_credits`, `refunded_credits`, `metadata` and its times |
+| `expiring_credits` | A grant of credits that expire: `bucket_id`, `granted_credits`, `remaining_credits`, `reason` and its times |
+| `item` | An item the tenant owns: `feature`, `item_key`, `credits_paid`, `reservation_id`, `purchased_at` |
+| `request` | A request of the last days, and the answer kept to replay: `idempotency_key`, `endpoint`, `response_status`, `response_body`, `created_at` |
+
+It costs reads like the exports: one per 100 rows of its `limit`.
+
+### `DELETE /v1/tenants/{tenant_id}`
+
+Deletes a tenant and everything stored about it, for good. **This can't be
+undone.**
+
+```bash
+curl -X DELETE https://strictledger-api.fly.dev/v1/tenants/cus_123 \
+  -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
+```
+
+```json
+{
+  "tenant_id": "cus_123",
+  "deleted_at": "2026-12-22T14:20:05.102934Z",
+  "id_blocked_until": "2027-01-21T14:20:05.102934Z"
+}
+```
+
+- It needs no `Idempotency-Key` and is safe to repeat: until
+  `id_blocked_until` it answers the same.
+- Until then, a grant or an import for the id is refused with 410
+  `tenant_deleted`, so a late or repeated request can't bring the tenant back.
+- 404 `wallet_not_found` means there is no such tenant.
+- It counts as one read. It finishes even if the connection drops, so after a
+  timeout just send it again.
 
 ### `POST /v1/import`
 
