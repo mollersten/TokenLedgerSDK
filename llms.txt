@@ -286,7 +286,7 @@ email or Slack, async or not. With nothing else, drop the whole `return`
 statement that calls it: the `console.warn` already logs the notice. Never send upgrade notices to end
 users.
 
-The client talks to the hosted API at `https://strictledger-api.fly.dev` by
+The client talks to the hosted API at `https://api.strictledger.com` by
 default. It retries network errors and busy responses by itself. Every
 write carries an idempotency key: yours if you pass `idempotencyKey`,
 otherwise one the client makes for that call. Its own retries reuse that

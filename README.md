@@ -52,6 +52,7 @@ process crashes.
 - [Rate limits](#rate-limits)
 - [Client options](#client-options)
 - [Upgrading from `tokenledger-sdk`](#upgrading-from-tokenledger-sdk)
+- [Upgrading from 0.8](#upgrading-from-08)
 - [Upgrading from 0.7](#upgrading-from-07)
 - [Upgrading from 0.6](#upgrading-from-06)
 - [Upgrading from 0.5](#upgrading-from-05)
@@ -86,7 +87,7 @@ await ledger.getBalance("cus_123");       // → 995
 That's it. `"cus_123"` is your own id for the customer: any string, such as a
 user id. The customer's wallet is created the first time you give them credits.
 
-The client talks to the hosted API at `https://strictledger-api.fly.dev` unless
+The client talks to the hosted API at `https://api.strictledger.com` unless
 you pass a `baseUrl` (see [Client options](#client-options)).
 
 ## The seven functions
@@ -1302,7 +1303,7 @@ const ledger = new StrictLedgerClient({
 | Option | Default | |
 | --- | --- | --- |
 | `apiKey` | (required) | Your secret API key: `sl_live_…` for real customers, `sl_test_…` for [test mode](#test-mode). |
-| `baseUrl` | `https://strictledger-api.fly.dev` | Where requests are sent. You only need it to go through a proxy of your own, or to reach a fake server in your tests. The default is exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
+| `baseUrl` | `https://api.strictledger.com` | Where requests are sent. You only need it to go through a proxy of your own, or to reach a fake server in your tests. The default is exported as `DEFAULT_BASE_URL`. An empty string throws, so a blank environment variable can't silently send traffic to the hosted API. |
 | `timeoutMs` | `10000` | Timeout for each attempt, in milliseconds. |
 | `maxRetries` | `2` | Retries for network errors, 5xx responses and `rate_limited`. |
 | `retryDelayMs` | `200` | Base delay for exponential backoff, in milliseconds. |
@@ -1324,7 +1325,15 @@ classes are now `StrictLedgerClient`, `StrictLedgerApiError` and
 `StrictLedgerNetworkError`; the old `TokenLedger…` names still work but are
 deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 (`tl_live_`, `tl_test_`) keep working. The API is at
-`https://strictledger-api.fly.dev`, the client's default.
+`https://api.strictledger.com`, the client's default.
+
+## Upgrading from 0.8
+
+0.9 changes no function. The API moved to Stockholm, and its address is now
+`https://api.strictledger.com`, the client's new default. The old one,
+`https://strictledger-api.fly.dev`, passes calls on to it, so earlier versions
+keep working, a little slower. If you set `baseUrl` to the old address, or allow
+outgoing connections by host name, change it there too.
 
 ## Upgrading from 0.7
 
@@ -1416,7 +1425,7 @@ from any language that can send HTTPS requests.
 
 | | |
 | --- | --- |
-| Base URL | `https://strictledger-api.fly.dev` |
+| Base URL | `https://api.strictledger.com` |
 | Authentication | `Authorization: Bearer sl_live_…` on every `/v1` request (`sl_test_…` for [test mode](#test-mode)) |
 | Body | JSON with `Content-Type: application/json`. Field names are `snake_case`. |
 | Unknown fields | Refused with 400 `invalid_request`, so a typo like `expiresAt` can't be silently ignored |
@@ -1529,7 +1538,7 @@ Responses carry these headers:
 Adds credits to a tenant's wallet. The first grant creates the wallet.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/grant \
+curl https://api.strictledger.com/v1/credits/grant \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: signup:cus_123" \
   -H "Content-Type: application/json" \
@@ -1573,7 +1582,7 @@ Puts a hold on credits before metered work starts. The hold is returned
 automatically if it's neither committed nor released within `ttl_seconds`.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/reserve \
+curl https://api.strictledger.com/v1/credits/reserve \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: 5f0c9c1e-3a8b-4a4f-9a51-2f9e2c1d7b10" \
   -H "Content-Type: application/json" \
@@ -1616,7 +1625,7 @@ hold, the rest goes back to the tenant. If it used more, the difference is
 taken from the balance.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/commit \
+curl https://api.strictledger.com/v1/credits/commit \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: 4d8a9515-00cc-4421-8753-c3996a5d3cda:commit" \
   -H "Content-Type: application/json" \
@@ -1662,7 +1671,7 @@ were on hold: they expire instead of going back to the balance.
 Cancels a hold and returns all of it to the tenant.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/release \
+curl https://api.strictledger.com/v1/credits/release \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: fe15aef3-ea17-47b0-a9e6-1e94f20b588b:release" \
   -H "Content-Type: application/json" \
@@ -1689,7 +1698,7 @@ Gives back all or part of a committed charge, as permanent credits. The
 charge is the reservation that was committed: its `reservation_id`.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/refund \
+curl https://api.strictledger.com/v1/credits/refund \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: refund:order_8812" \
   -H "Content-Type: application/json" \
@@ -1737,7 +1746,7 @@ that bought it is refunded. The grant is named by its `ledger_entry_id`, as
 `/v1/credits/grant` returned it (or the `id` of its `GRANT` ledger entry).
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/credits/revoke \
+curl https://api.strictledger.com/v1/credits/revoke \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: revoke:re_3Q8x" \
   -H "Content-Type: application/json" \
@@ -1832,7 +1841,7 @@ Balances, expiring credits, and the 20 most recent ledger entries, newest first.
 URL-encode `tenant_id` if it contains special characters.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/tenants/cus_123/wallet \
+curl https://api.strictledger.com/v1/tenants/cus_123/wallet \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
@@ -1902,7 +1911,7 @@ Every ledger entry of the account, a page at a time, in the shape of
 `recent_ledger` above.
 
 ```bash
-curl "https://strictledger-api.fly.dev/v1/ledger?limit=500" \
+curl "https://api.strictledger.com/v1/ledger?limit=500" \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
@@ -1952,7 +1961,7 @@ Every tenant of the account with its balances, in `tenant_id` order, a page
 at a time.
 
 ```bash
-curl "https://strictledger-api.fly.dev/v1/tenants?limit=1000" \
+curl "https://api.strictledger.com/v1/tenants?limit=1000" \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
@@ -1987,7 +1996,7 @@ at a time. See
 [Show or delete a customer's data](#show-or-delete-a-customers-data).
 
 ```bash
-curl "https://strictledger-api.fly.dev/v1/tenants/cus_123/data?limit=1000" \
+curl "https://api.strictledger.com/v1/tenants/cus_123/data?limit=1000" \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
@@ -2028,7 +2037,7 @@ Deletes a tenant and everything stored about it, for good. **This can't be
 undone.**
 
 ```bash
-curl -X DELETE https://strictledger-api.fly.dev/v1/tenants/cus_123 \
+curl -X DELETE https://api.strictledger.com/v1/tenants/cus_123 \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY"
 ```
 
@@ -2056,7 +2065,7 @@ already bought, or both. See
 when and why.
 
 ```bash
-curl https://strictledger-api.fly.dev/v1/import \
+curl https://api.strictledger.com/v1/import \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Idempotency-Key: from-stripe-2026-11" \
   -H "Content-Type: application/json" \
@@ -2144,7 +2153,7 @@ Send either field or both; the one left out stays as it is. `PATCH` needs no
   declined, until a whole billing period has run in Hard Cap mode.
 
 ```bash
-curl -X PATCH https://strictledger-api.fly.dev/v1/settings \
+curl -X PATCH https://api.strictledger.com/v1/settings \
   -H "Authorization: Bearer $STRICTLEDGER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"item_retention_days": 90, "mode": "hard_cap"}'

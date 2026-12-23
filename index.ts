@@ -56,7 +56,7 @@ export type ReservationStatus = "PENDING" | "COMMITTED" | "RELEASED" | "EXPIRED"
 // ---------------------------------------------------------------------------
 
 /** The hosted StrictLedger API, used when `baseUrl` is not given. */
-export const DEFAULT_BASE_URL = "https://strictledger-api.fly.dev";
+export const DEFAULT_BASE_URL = "https://api.strictledger.com";
 
 /**
  * The feature used when a call doesn't name one. Features label what a charge
