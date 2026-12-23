@@ -1329,11 +1329,11 @@ deprecated. New API keys start `sl_live_` and `sl_test_`; keys from before
 
 ## Upgrading from 0.8
 
-0.9 changes no function. The API moved to Stockholm, and its address is now
-`https://api.strictledger.com`, the client's new default. The old one,
-`https://strictledger-api.fly.dev`, passes calls on to it, so earlier versions
-keep working, a little slower. If you set `baseUrl` to the old address, or allow
-outgoing connections by host name, change it there too.
+0.9 changes no function, but you need it: the API moved to Stockholm, and its
+address is now `https://api.strictledger.com`, the client's new default. The old
+one, `https://strictledger-api.fly.dev`, is closed, so 0.8 and earlier can't reach
+the API unless you set `baseUrl` to the new address. If you set `baseUrl` to the
+old address, or allow outgoing connections by host name, change it there too.
 
 ## Upgrading from 0.7
 
