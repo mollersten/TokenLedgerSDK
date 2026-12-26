@@ -182,7 +182,8 @@ charged.
   with the same key charges nothing more. If the first call charged nothing
   (too few credits, or a crash halfway), calling again with the same key
   tries again.
-- `metadata`: stored on the ledger entry.
+- `metadata`: stored on the ledger entry, such as `{ team: "sales" }` (see
+  [Usage per team](#usage-per-team)).
 
 ### `getBalance`
 
@@ -229,7 +230,7 @@ const report = await ledger.meter("cus_123", 50, async (use) => {
 - `ttlSeconds`: how long the work may take; the default is 60. If it takes
   longer, nothing is charged and `meter` throws, so set this above your
   slowest run.
-- `feature`, `metadata`.
+- `feature`, `metadata`: stored with the charge, as for `charge`.
 - `idempotencyKey`: usually best left out. The same key charges once, but
   `work` runs on every call. A repeat after a successful charge runs it again
   and charges nothing more (or throws `idempotency_key_mismatch` if it
@@ -277,7 +278,8 @@ case `produce` doesn't run.
 - `feature`: put items in groups. The same `itemKey` under another feature is a
   different item.
 - `ttlSeconds`: how long `produce` may take; the default is 60.
-- `waitMs`, `metadata`.
+- `waitMs`.
+- `metadata`: stored on the ledger entry, as for `charge`.
 
 See [Charge once per item](#charge-once-per-item) for how racing requests are
 handled and how to choose an `itemKey`.
@@ -499,7 +501,8 @@ const { result, cost, uncoveredCredits } = await ledger.withCreditHold(
 ```
 
 - **Return value:** the callback returns the credits used: either a number, or
-  `{ cost, result?, metadata? }`.
+  `{ cost, result?, metadata? }`. This `metadata` is added to the one you gave
+  with the hold; if both have the same key, this one is kept.
 - **Balance too low:** if the customer can't cover `estimateCredits`, it throws
   `InsufficientCreditsError` before your callback runs.
 - **Callback throws:** the hold is released, nothing is charged, and your
@@ -740,7 +743,41 @@ for await (const page of ledger.exportLedger({ cursor })) {
   `CREDIT_EXPIRE`) have no key, and neither do entries written before keys
   were kept (December 2026).
 
-Every customer's balances, in `tenantId` order:
+### Usage per team
+
+When a customer asks which of its teams used the credits, say who each charge
+is for in `metadata`. It works the same with `charge`, `meter`, `chargeOnce`
+and `withCreditHold`:
+
+```ts
+await ledger.charge("cus_123", 5, { metadata: { team: "sales" } });
+```
+
+Then add up the entries that charge for work. What you gave is under
+`metadata`, inside the entry's own `metadata`:
+
+```ts
+const used = new Map<string, number>();
+for await (const page of ledger.exportLedger({ tenantId: "cus_123" })) {
+  for (const entry of page.entries) {
+    // OVERAGE_DEDUCT: what the work used beyond its hold
+    if (entry.entryType !== "COMMIT" && entry.entryType !== "OVERAGE_DEDUCT") continue;
+    const { team = "unknown" } = (entry.metadata.metadata ?? {}) as { team?: string };
+    used.set(team, (used.get(team) ?? 0) - entry.deltaAvailable - entry.deltaReserved);
+  }
+}
+```
+
+- **One month:** compare each entry's `createdAt` with the start and the end
+  of the month.
+- **Refunds** are entries of their own (`REFUND`), with the same
+  `reservationId` as the charge they give back.
+- **Personal data:** a team is enough for most statements. If you save a
+  person's id, the entry is about that person.
+
+### Every customer's balance
+
+In `tenantId` order:
 
 ```ts
 for await (const page of ledger.exportBalances()) {
@@ -1432,7 +1469,7 @@ from any language that can send HTTPS requests.
 | Credits | Whole numbers, up to 9,007,199,254,740,991 (2^53 − 1) |
 | Times | RFC 3339 in UTC, such as `2026-12-31T23:59:59Z` |
 | `tenant_id`, `feature`, `item_key` | 1–255 characters, no control characters |
-| `metadata` | Any JSON object, up to 16 KB. Stored with the grant, hold or commit. |
+| `metadata` | Any JSON object, up to 16 KB. Stored with the grant, hold or commit. The entries that charge for a hold (`COMMIT` and `OVERAGE_DEDUCT`) have the metadata of the hold and of its commit together, under `metadata.metadata`. |
 | `reason` | Free text, up to 1,024 characters |
 
 | Method | Path | Does |
@@ -1596,7 +1633,7 @@ curl https://api.strictledger.com/v1/credits/reserve \
 | `estimate_credits` | required | Credits to hold, at least 1 |
 | `ttl_seconds` | optional | How long the hold lives: 1–2,592,000 (30 days), default 60 |
 | `item_key` | optional | Charge this item only once. See [below](#charge-once-per-item-over-http). |
-| `metadata` | optional | Stored with the hold |
+| `metadata` | optional | Stored with the hold, and on the ledger entry when the hold is charged |
 | `retry_ended_hold` | optional | `true`: if this `Idempotency-Key` already made a hold that was released or expired without charging, make a new one. A hold that is pending or committed is still answered as before, so nothing is charged twice. Default `false`. It isn't part of the body a repeated key is compared with. |
 
 Allowed (200):
@@ -1637,7 +1674,7 @@ curl https://api.strictledger.com/v1/credits/commit \
 | `tenant_id` | required | |
 | `reservation_id` | required | From the reserve |
 | `actual_credits_used` | required | 0 or more. At least 1 for an item hold (release it to charge nothing). |
-| `metadata` | optional | Stored on the ledger entry |
+| `metadata` | optional | Stored on the ledger entry, together with the hold's. If both have the same key, this one is kept. |
 
 ```json
 {

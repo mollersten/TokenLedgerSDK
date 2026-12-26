@@ -240,9 +240,11 @@ export interface LedgerEntry {
   balanceAvailableAfter: number;
   balanceReservedAfter: number;
   /**
-   * What this event recorded beyond the amounts: a grant's reason, a
-   * commit's metadata, who expired it. (Entries written before the ledger
-   * was normalized may also carry `feature` and `buckets` here.)
+   * What this event recorded beyond the amounts: a grant's reason, who
+   * expired it, and under `metadata` what you gave with the call. For a
+   * charge (`COMMIT`, `OVERAGE_DEDUCT`) that is the metadata of the hold and
+   * of its commit together. (Entries written before the ledger was
+   * normalized may also carry `feature` and `buckets` here.)
    */
   metadata: Metadata;
   /** The feature of the reservation this entry belongs to, if any. */

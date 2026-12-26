@@ -156,6 +156,34 @@ await check("listLedger filters by customer and time", async () => {
   await rejectsWith(ledger.listLedger({ limit: 0 }), 400, "invalid_limit");
 });
 
+await check("usage per team adds up over every way to charge (the README's recipe)", async () => {
+  const c = customer();
+  customers.push(c);
+  await ledger.addCredits(c, 100);
+  const sales = { metadata: { team: "sales" } };
+  await ledger.charge(c, 5, sales);
+  await ledger.meter(c, 10, async (use) => use(3), sales);
+  await ledger.meter(c, 10, async (use) => use(14), sales); // 4 more than it held
+  await ledger.chargeOnce(c, "email:1", 2, () => "a@example.test", sales);
+  await ledger.withCreditHold({ tenantId: c, estimateCredits: 10, metadata: { team: "sales", model: "small" } }, () => ({
+    cost: 6,
+    metadata: { team: "support" }, // the work turned out to be theirs
+  }));
+  await ledger.charge(c, 1);
+
+  const used = new Map<string, number>();
+  for await (const page of ledger.exportLedger({ tenantId: c })) {
+    for (const entry of page.entries) {
+      // OVERAGE_DEDUCT: what the work used beyond its hold
+      if (entry.entryType !== "COMMIT" && entry.entryType !== "OVERAGE_DEDUCT") continue;
+      const { team = "unknown" } = (entry.metadata.metadata ?? {}) as { team?: string };
+      used.set(team, (used.get(team) ?? 0) - entry.deltaAvailable - entry.deltaReserved);
+    }
+  }
+  assert.deepEqual(Object.fromEntries(used), { sales: 24, support: 6, unknown: 1 });
+  assert.equal(await ledger.getBalance(c), 100 - 31);
+});
+
 await check("exportBalances lists every customer with their balances", async () => {
   const tenants: TenantBalance[] = [];
   for await (const page of ledger.exportBalances({ limit: 2 })) tenants.push(...page.tenants);
