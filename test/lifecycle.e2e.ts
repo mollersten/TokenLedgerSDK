@@ -14,6 +14,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { InsufficientCreditsError, StrictLedgerClient, StrictLedgerApiError } from "../index.ts";
@@ -145,7 +146,9 @@ const env = {
   USAGE_FLUSH_INTERVAL_MS: "200",
   RUST_LOG: "warn",
 };
-const server: ChildProcess = spawn(localDb, [`${backendDir}target/debug/backend`], { cwd: backendDir, env, stdio: "inherit" });
+// Not in backendDir: the server reads the `.env` where it starts, and the one
+// there has real keys (for sending email, say).
+const server: ChildProcess = spawn(localDb, [`${backendDir}target/debug/backend`], { cwd: tmpdir(), env, stdio: "inherit" });
 const stop = () => {
   server.kill("SIGTERM");
   stripe.close();
@@ -168,7 +171,7 @@ async function waitFor<T>(what: string, fn: () => Promise<T | undefined>, ms = 1
 await waitFor("the server", async () => ((await fetch(`${baseUrl}/livez`)).ok ? true : undefined));
 
 function admin(...args: string[]): string {
-  const run = spawnSync(localDb, [`${backendDir}target/debug/admin`, ...args], { cwd: backendDir, env, encoding: "utf8" });
+  const run = spawnSync(localDb, [`${backendDir}target/debug/admin`, ...args], { cwd: tmpdir(), env, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   return run.stdout;
 }
